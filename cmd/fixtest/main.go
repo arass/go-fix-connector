@@ -637,7 +637,53 @@ func testOptionsComplexRQD(app *fix.Application, r *bufio.Reader) {
 		},
 	})
 
-	waitNext(r, "Scenario 69: XLY Covered Call - Buy 100 XLY / Sell 1 117 Call MKT")
+	// This case mirrors the requested OCC symbols exactly:
+	// META 260717C00670000 is the July 17, 2026 $670 call, and
+	// META 260717C00690000 is the July 17, 2026 $690 call. Selling the lower
+	// strike and buying the higher strike creates a call credit spread.
+	waitNext(r, "Scenario 69: META Credit Call Spread - Sell 10 670 Calls / Buy 10 690 Calls for 7.50 credit")
+	app.SendMultilegOrder(fix.MultilegOrderParams{
+		Symbol:     "META",
+		Side:       fix.SideSell,
+		Qty:        "10",
+		OrdType:    fix.OrdTypeLimit,
+		Price:      "7.50",
+		TIF:        fix.TimeInForceDay,
+		TradingSes: fix.TradingSessionBoth,
+		Text:       "RQD Credit Spread: STO 10 META 20260717 670C, BTO 10 META 20260717 690C, net credit 7.50",
+		Legs: []fix.MultilegLegParams{
+			{
+				LegRefID:           "STO-670C",
+				Symbol:             "META",
+				SecurityType:       fix.SecurityTypeOption,
+				CFICode:            fix.LegCFICodeCall,
+				MaturityMonthYear:  "202607",
+				MaturityDate:       "20260717",
+				StrikePrice:        "670",
+				ContractMultiplier: "100",
+				RatioQty:           "1",
+				Qty:                "10",
+				Side:               fix.SideSell,
+				PositionEffect:     fix.OpenCloseOpen,
+			},
+			{
+				LegRefID:           "BTO-690C",
+				Symbol:             "META",
+				SecurityType:       fix.SecurityTypeOption,
+				CFICode:            fix.LegCFICodeCall,
+				MaturityMonthYear:  "202607",
+				MaturityDate:       "20260717",
+				StrikePrice:        "690",
+				ContractMultiplier: "100",
+				RatioQty:           "1",
+				Qty:                "10",
+				Side:               fix.SideBuy,
+				PositionEffect:     fix.OpenCloseOpen,
+			},
+		},
+	})
+
+	waitNext(r, "Scenario 70: XLY Covered Call - Buy 100 XLY / Sell 1 117 Call MKT")
 	app.SendMultilegOrder(fix.MultilegOrderParams{
 		Symbol:     "XLY",
 		Side:       fix.SideBuy,
@@ -673,7 +719,7 @@ func testOptionsComplexRQD(app *fix.Application, r *bufio.Reader) {
 		},
 	})
 
-	waitNext(r, "Scenario 70: XLY Covered Call Roll - Buy close Jul 117 Call / Sell open Sep 117 Call for 4.50 debit")
+	waitNext(r, "Scenario 71: XLY Covered Call Roll - Buy close Jul 117 Call / Sell open Sep 117 Call for 4.50 debit")
 	app.SendMultilegOrder(fix.MultilegOrderParams{
 		Symbol:     "XLY",
 		Side:       fix.SideBuy,
@@ -715,7 +761,7 @@ func testOptionsComplexRQD(app *fix.Application, r *bufio.Reader) {
 		},
 	})
 
-	waitNext(r, "Scenario 71: EWJ Married Put - Buy 100 EWJ / Buy 1 92 Put for 94.50 debit")
+	waitNext(r, "Scenario 72: EWJ Married Put - Buy 100 EWJ / Buy 1 92 Put for 94.50 debit")
 	app.SendMultilegOrder(fix.MultilegOrderParams{
 		Symbol:     "EWJ",
 		Side:       fix.SideBuy,
@@ -753,7 +799,7 @@ func testOptionsComplexRQD(app *fix.Application, r *bufio.Reader) {
 		},
 	})
 
-	waitNext(r, "Scenario 72: MSFT Debit Call Spread - Buy 425 Call / Sell 430 Call for 1.00 debit")
+	waitNext(r, "Scenario 73: MSFT Debit Call Spread - Buy 425 Call / Sell 430 Call for 1.00 debit")
 	app.SendMultilegOrder(fix.MultilegOrderParams{
 		Symbol:     "MSFT",
 		Side:       fix.SideBuy,
