@@ -182,7 +182,7 @@ type MultilegOrderParams struct {
 	Side         string // Top-level net side: Buy for debit orders, Sell for credit orders
 	Qty          string // Top-level strategy quantity, commonly "1" for one package
 	OrdType      string // Market or Limit for the package
-	Price        string // Net package price, such as "3.00" debit or "4.00" credit
+	Price        string // Signed net package price: positive debit, negative credit, or zero for even
 	TIF          string // Time in force for the package
 	TradingSes   string // RQD trading session tag, when needed
 	Text         string // Human-readable label for logs and downstream OMS screens

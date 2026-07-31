@@ -597,11 +597,13 @@ func testOptionsComplexRQD(app *fix.Application, r *bufio.Reader) {
 
 	waitNext(r, "Scenario 68: AMZN Credit Put Spread - Sell 250 Put / Buy 240 Put for 4.00 credit")
 	app.SendMultilegOrder(fix.MultilegOrderParams{
-		Symbol:     "AMZN",
-		Side:       fix.SideSell,
-		Qty:        "1",
-		OrdType:    fix.OrdTypeLimit,
-		Price:      "4.00",
+		Symbol:  "AMZN",
+		Side:    fix.SideSell,
+		Qty:     "1",
+		OrdType: fix.OrdTypeLimit,
+		// TRAFiX requires a negative Tag 44 for a net-credit spread.
+		// A positive Tag 44 represents a debit, while zero represents an even order.
+		Price:      "-4.00",
 		TIF:        fix.TimeInForceDay,
 		TradingSes: fix.TradingSessionBoth,
 		Text:       "RQD Credit Spread: STO 1 AMZN 20260717 250P, BTO 1 AMZN 20260717 240P, net credit 4.00",
@@ -643,11 +645,13 @@ func testOptionsComplexRQD(app *fix.Application, r *bufio.Reader) {
 	// strike and buying the higher strike creates a call credit spread.
 	waitNext(r, "Scenario 69: META Credit Call Spread - Sell 10 670 Calls / Buy 10 690 Calls for 7.50 credit")
 	app.SendMultilegOrder(fix.MultilegOrderParams{
-		Symbol:     "META",
-		Side:       fix.SideSell,
-		Qty:        "10",
-		OrdType:    fix.OrdTypeLimit,
-		Price:      "7.50",
+		Symbol:  "META",
+		Side:    fix.SideSell,
+		Qty:     "10",
+		OrdType: fix.OrdTypeLimit,
+		// Keep the credit sign in Tag 44 even though the package side is Sell.
+		// This lets TRAFiX verify that mixed debit/credit prices are not inverted.
+		Price:      "-7.50",
 		TIF:        fix.TimeInForceDay,
 		TradingSes: fix.TradingSessionBoth,
 		Text:       "RQD Credit Spread: STO 10 META 20260717 670C, BTO 10 META 20260717 690C, net credit 7.50",
