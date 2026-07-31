@@ -1,5 +1,7 @@
 #!/bin/bash
 
+# if you want logs: ./run-fix-cert.sh  &> last.test.run
+
 START_TIME_SECONDS=$(date +%s)
 echo "Run started on $(date) for this execution."
 
