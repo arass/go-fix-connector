@@ -27,6 +27,16 @@ type Option func(*clientOptions)
 type clientOptions struct {
 	storeFactory quickfix.MessageStoreFactory
 	logFactory   quickfix.LogFactory
+	handlers     Handlers
+}
+
+// WithHandlers registers structured callbacks for inbound FIX results. Reports
+// may arrive concurrently and out of request order; use their FIX identifiers
+// for correlation.
+func WithHandlers(handlers Handlers) Option {
+	return func(options *clientOptions) {
+		options.handlers = handlers
+	}
 }
 
 // WithMessageStoreFactory selects how quickfixgo persists sequence numbers and
@@ -78,7 +88,7 @@ func NewClient(settings *quickfix.Settings, options ...Option) (*Client, error) 
 		}
 	}
 
-	application := internalfix.NewApplication()
+	application := internalfix.NewApplication(configuration.handlers)
 	initiator, err := quickfix.NewInitiator(
 		application,
 		configuration.storeFactory,

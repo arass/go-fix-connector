@@ -25,13 +25,18 @@ type Application struct {
 	sessionID   quickfix.SessionID // Stores the ID of the current connection.
 	loggedOn    bool
 	stateChange chan struct{}
+	handlers    Handlers
 }
 
 // NewApplication creates a new instance of our FIX application logic.
-func NewApplication() *Application {
-	return &Application{
+func NewApplication(handlers ...Handlers) *Application {
+	app := &Application{
 		stateChange: make(chan struct{}),
 	}
+	if len(handlers) > 0 {
+		app.handlers = handlers[0]
+	}
+	return app
 }
 
 // OnCreate is called when a FIX session is created (before connecting).
@@ -124,7 +129,12 @@ func (a *Application) FromAdmin(msg *quickfix.Message, sessionID quickfix.Sessio
 	switch msgType {
 	case MsgTypeReject:
 		// Tag 35 = 3: The server is rejecting a session-level message (like an unauthorized order)
-		printReject(msg)
+		reject := parseSessionReject(msg, sessionID)
+		if a.handlers.OnSessionReject != nil {
+			a.handlers.OnSessionReject(reject)
+		} else {
+			printReject(msg)
+		}
 	case MsgTypeHeartBeat:
 		// Tag 35 = 0: Heartbeat. We do nothing and don't log it to avoid clutter.
 		return nil
@@ -148,10 +158,20 @@ func (a *Application) FromApp(msg *quickfix.Message, sessionID quickfix.SessionI
 	switch msgType {
 	case MsgTypeExecutionReport:
 		// Tag 35 = 8: The server is updating us on an order
-		printExecutionReport(msg)
+		report := parseExecutionReport(msg, sessionID)
+		if a.handlers.OnExecutionReport != nil {
+			a.handlers.OnExecutionReport(report)
+		} else {
+			printExecutionReport(msg)
+		}
 	case MsgTypeOrderCancelReject:
 		// Tag 35 = 9: The server rejected a cancel request
-		printOrderCancelReject(msg)
+		reject := parseOrderCancelReject(msg, sessionID)
+		if a.handlers.OnOrderCancelReject != nil {
+			a.handlers.OnOrderCancelReject(reject)
+		} else {
+			printOrderCancelReject(msg)
+		}
 	default:
 		// Any other message we don't explicitly handle
 		log.Printf("Info: Received generic message: %s", msg.String())

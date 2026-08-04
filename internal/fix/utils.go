@@ -12,6 +12,8 @@ import (
 // printExecutionReport parses and prints the details of an Execution Report.
 func printExecutionReport(msg *quickfix.Message) {
 	// Extract fields from the message body
+	clOrdID, _ := msg.Body.GetString(TagClOrdID)
+	origClOrdID, _ := msg.Body.GetString(TagOrigClOrdID)
 	orderID, _ := msg.Body.GetString(TagOrderID)
 	execType, _ := msg.Body.GetString(TagExecType)
 	ordStatus, _ := msg.Body.GetString(TagOrdStatus)
@@ -21,6 +23,10 @@ func printExecutionReport(msg *quickfix.Message) {
 
 	// Print a clean, human-readable table
 	fmt.Printf("\n--- [Execution Report] ---\n")
+	fmt.Printf("Client Order ID: %s\n", clOrdID)
+	if origClOrdID != "" {
+		fmt.Printf("Original Client ID: %s\n", origClOrdID)
+	}
 	fmt.Printf("Server Order ID: %s\n", orderID)
 	fmt.Printf("Event Type:      %s\n", translateExecType(execType))
 	fmt.Printf("Current Status:  %s\n", translateOrdStatus(ordStatus))
@@ -32,6 +38,7 @@ func printExecutionReport(msg *quickfix.Message) {
 
 // printOrderCancelReject parses and prints the details of a Cancel Reject.
 func printOrderCancelReject(msg *quickfix.Message) {
+	clOrdID, _ := msg.Body.GetString(TagClOrdID)
 	orderID, _ := msg.Body.GetString(TagOrderID)
 	origClOrdID, _ := msg.Body.GetString(TagOrigClOrdID)
 	ordStatus, _ := msg.Body.GetString(TagOrdStatus)
@@ -39,6 +46,7 @@ func printOrderCancelReject(msg *quickfix.Message) {
 
 	fmt.Printf("\n--- [Order Cancel Reject] ---\n")
 	fmt.Printf("Reason:          %s\n", text)
+	fmt.Printf("Cancel Request ID: %s\n", clOrdID)
 	fmt.Printf("Server Order ID: %s\n", orderID)
 	fmt.Printf("Orig Client ID:  %s\n", origClOrdID)
 	fmt.Printf("Order Status:    %s\n", translateOrdStatus(ordStatus))

@@ -108,6 +108,61 @@ func TestValidateOrderRefRequiresExplicitIdentity(t *testing.T) {
 	}
 }
 
+func TestExecutionReportsAreCorrelatedByMessageIDsNotArrivalOrder(t *testing.T) {
+	var received []ExecutionReport
+	app := NewApplication(Handlers{
+		OnExecutionReport: func(report ExecutionReport) {
+			received = append(received, report)
+		},
+	})
+	sessionID := quickfix.SessionID{BeginString: "FIX.4.4", SenderCompID: "SENDER", TargetCompID: "TARGET"}
+
+	// Deliver the second order's response first. This is normal in a real-time
+	// system and must not change which request either report belongs to.
+	app.FromApp(executionReportMessage("ORD-2", "SERVER-2"), sessionID)
+	app.FromApp(executionReportMessage("ORD-1", "SERVER-1"), sessionID)
+
+	if len(received) != 2 {
+		t.Fatalf("received %d reports; want 2", len(received))
+	}
+	if received[0].ClOrdID != "ORD-2" || received[0].OrderID != "SERVER-2" {
+		t.Fatalf("first report correlation = %#v; want ORD-2/SERVER-2", received[0])
+	}
+	if received[1].ClOrdID != "ORD-1" || received[1].OrderID != "SERVER-1" {
+		t.Fatalf("second report correlation = %#v; want ORD-1/SERVER-1", received[1])
+	}
+}
+
+func TestCancelRejectRetainsRequestAndOriginalOrderIDs(t *testing.T) {
+	var received OrderCancelReject
+	app := NewApplication(Handlers{
+		OnOrderCancelReject: func(reject OrderCancelReject) {
+			received = reject
+		},
+	})
+	msg := quickfix.NewMessage()
+	msg.Header.SetField(TagMsgType, quickfix.FIXString(MsgTypeOrderCancelReject))
+	msg.Body.SetField(TagClOrdID, quickfix.FIXString("CAN-200"))
+	msg.Body.SetField(TagOrigClOrdID, quickfix.FIXString("ORD-100"))
+	msg.Body.SetField(TagOrderID, quickfix.FIXString("SERVER-50"))
+
+	app.FromApp(msg, quickfix.SessionID{})
+
+	if received.ClOrdID != "CAN-200" || received.OrigClOrdID != "ORD-100" || received.OrderID != "SERVER-50" {
+		t.Fatalf("cancel reject correlation = %#v", received)
+	}
+}
+
+func executionReportMessage(clOrdID string, orderID string) *quickfix.Message {
+	msg := quickfix.NewMessage()
+	msg.Header.SetField(TagMsgType, quickfix.FIXString(MsgTypeExecutionReport))
+	msg.Body.SetField(TagClOrdID, quickfix.FIXString(clOrdID))
+	msg.Body.SetField(TagOrderID, quickfix.FIXString(orderID))
+	msg.Body.SetField(TagExecType, quickfix.FIXString(ExecTypeNew))
+	msg.Body.SetField(TagOrdStatus, quickfix.FIXString("0"))
+	return msg
+}
+
 // Example of how you might test message handling in the future
 func TestFromApp_ExecutionReport(t *testing.T) {
 	app := NewApplication()

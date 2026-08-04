@@ -12,6 +12,10 @@ type ReplaceOrderParams = internalfix.ReplaceOrderParams
 type CancelOrderParams = internalfix.CancelOrderParams
 type MultilegOrderParams = internalfix.MultilegOrderParams
 type MultilegLegParams = internalfix.MultilegLegParams
+type Handlers = internalfix.Handlers
+type ExecutionReport = internalfix.ExecutionReport
+type OrderCancelReject = internalfix.OrderCancelReject
+type SessionReject = internalfix.SessionReject
 
 // Only values needed to construct the supported requests are re-exported.
 // Raw FIX tags, message types, and engine implementation constants stay private.

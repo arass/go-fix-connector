@@ -71,7 +71,13 @@ if err != nil {
 	log.Fatal(err)
 }
 
-client, err := fix.NewClient(settings)
+client, err := fix.NewClient(settings, fix.WithHandlers(fix.Handlers{
+	OnExecutionReport: func(report fix.ExecutionReport) {
+		// FIX responses can arrive out of order. Correlate them with ClOrdID,
+		// OrigClOrdID, and OrderID rather than callback arrival order.
+		log.Printf("order %s server ID %s status %s", report.ClOrdID, report.OrderID, report.OrdStatus)
+	},
+}))
 if err != nil {
 	log.Fatal(err)
 }
