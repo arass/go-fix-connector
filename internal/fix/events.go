@@ -1,86 +1,240 @@
 package fix
 
-import "github.com/quickfixgo/quickfix"
+import (
+	"fmt"
+	"strings"
+	"sync"
+	"time"
 
-// Handlers receives inbound FIX results. Callbacks can arrive concurrently and
-// in a different order than requests were sent. Consumers must correlate each
-// event by its FIX identifiers rather than by callback arrival order.
+	"github.com/quickfixgo/quickfix"
+)
+
+// Handlers receives inbound FIX events. The application places callbacks on an
+// ordered dispatcher, so slow consumer code does not block quickfixgo's receive
+// path. Events for this single-session client are delivered in enqueue order.
 type Handlers struct {
+	OnLogon             func(SessionEvent)
+	OnLogout            func(SessionEvent)
 	OnExecutionReport   func(ExecutionReport)
 	OnOrderCancelReject func(OrderCancelReject)
 	OnSessionReject     func(SessionReject)
+	OnUnhandledMessage  func(UnhandledMessage)
+	OnError             func(error)
 }
 
-// ExecutionReport is the supported, structured view of FIX MsgType=8. The
-// three identifiers are all retained because counterparties may use different
-// ones at different stages of an order and replacement chain.
+// SessionEvent describes a logon or logout state transition.
+type SessionEvent struct {
+	ReceivedAt time.Time
+	SessionID  quickfix.SessionID
+}
+
+// ExecutionReport is the supported, structured view of FIX MsgType=8.
 type ExecutionReport struct {
+	ReceivedAt  time.Time
 	SessionID   quickfix.SessionID
+	MsgType     string
 	ClOrdID     string
 	OrigClOrdID string
 	OrderID     string
+	ExecID      string
 	ExecType    string
 	OrdStatus   string
 	CumQty      string
 	LeavesQty   string
+	LastQty     string
 	AvgPx       string
 	Text        string
+	Raw         string
 }
 
 // OrderCancelReject is the supported, structured view of FIX MsgType=9.
 type OrderCancelReject struct {
+	ReceivedAt  time.Time
 	SessionID   quickfix.SessionID
+	MsgType     string
 	ClOrdID     string
 	OrigClOrdID string
 	OrderID     string
 	OrdStatus   string
 	Text        string
+	Raw         string
 }
 
 // SessionReject is the supported, structured view of FIX MsgType=3.
 type SessionReject struct {
+	ReceivedAt time.Time
 	SessionID  quickfix.SessionID
+	MsgType    string
 	RefSeqNum  string
 	RefMsgType string
 	Text       string
+	Raw        string
 }
 
-func parseExecutionReport(msg *quickfix.Message, sessionID quickfix.SessionID) ExecutionReport {
-	return ExecutionReport{
+// UnhandledMessage preserves a safe string snapshot of a message for which the
+// library has no typed event.
+type UnhandledMessage struct {
+	ReceivedAt time.Time
+	SessionID  quickfix.SessionID
+	MsgType    string
+	Raw        string
+}
+
+func parseExecutionReport(msg *quickfix.Message, sessionID quickfix.SessionID, receivedAt time.Time) (ExecutionReport, error) {
+	event := ExecutionReport{
+		ReceivedAt:  receivedAt,
 		SessionID:   sessionID,
+		MsgType:     MsgTypeExecutionReport,
 		ClOrdID:     bodyString(msg, TagClOrdID),
 		OrigClOrdID: bodyString(msg, TagOrigClOrdID),
 		OrderID:     bodyString(msg, TagOrderID),
+		ExecID:      bodyString(msg, TagExecID),
 		ExecType:    bodyString(msg, TagExecType),
 		OrdStatus:   bodyString(msg, TagOrdStatus),
 		CumQty:      bodyString(msg, TagCumQty),
 		LeavesQty:   bodyString(msg, TagLeavesQty),
+		LastQty:     bodyString(msg, TagLastQty),
 		AvgPx:       bodyString(msg, TagAvgPx),
 		Text:        bodyString(msg, TagText),
+		Raw:         msg.String(),
 	}
+	return event, requiredFieldsError("execution report", map[string]string{
+		"ClOrdID(11)":   event.ClOrdID,
+		"OrderID(37)":   event.OrderID,
+		"ExecID(17)":    event.ExecID,
+		"ExecType(150)": event.ExecType,
+		"OrdStatus(39)": event.OrdStatus,
+	})
 }
 
-func parseOrderCancelReject(msg *quickfix.Message, sessionID quickfix.SessionID) OrderCancelReject {
-	return OrderCancelReject{
+func parseOrderCancelReject(msg *quickfix.Message, sessionID quickfix.SessionID, receivedAt time.Time) (OrderCancelReject, error) {
+	event := OrderCancelReject{
+		ReceivedAt:  receivedAt,
 		SessionID:   sessionID,
+		MsgType:     MsgTypeOrderCancelReject,
 		ClOrdID:     bodyString(msg, TagClOrdID),
 		OrigClOrdID: bodyString(msg, TagOrigClOrdID),
 		OrderID:     bodyString(msg, TagOrderID),
 		OrdStatus:   bodyString(msg, TagOrdStatus),
 		Text:        bodyString(msg, TagText),
+		Raw:         msg.String(),
 	}
+	return event, requiredFieldsError("order cancel reject", map[string]string{
+		"ClOrdID(11)":     event.ClOrdID,
+		"OrigClOrdID(41)": event.OrigClOrdID,
+		"OrderID(37)":     event.OrderID,
+		"OrdStatus(39)":   event.OrdStatus,
+	})
 }
 
-func parseSessionReject(msg *quickfix.Message, sessionID quickfix.SessionID) SessionReject {
-	return SessionReject{
+func parseSessionReject(msg *quickfix.Message, sessionID quickfix.SessionID, receivedAt time.Time) (SessionReject, error) {
+	event := SessionReject{
+		ReceivedAt: receivedAt,
 		SessionID:  sessionID,
+		MsgType:    MsgTypeReject,
 		RefSeqNum:  bodyString(msg, TagRefSeqNum),
 		RefMsgType: bodyString(msg, TagRefMsgType),
 		Text:       bodyString(msg, TagText),
+		Raw:        msg.String(),
 	}
+	return event, requiredFieldsError("session reject", map[string]string{
+		"RefSeqNum(45)": event.RefSeqNum,
+	})
 }
 
 func bodyString(msg *quickfix.Message, tag quickfix.Tag) string {
 	value, _ := msg.Body.GetString(tag)
 	return value
+}
+
+func requiredFieldsError(eventName string, fields map[string]string) error {
+	missing := make([]string, 0)
+	for name, value := range fields {
+		if value == "" {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	return fmt.Errorf("malformed %s: missing required %s", eventName, strings.Join(missing, ", "))
+}
+
+// eventDispatcher is an unbounded, ordered callback queue. Enqueue holds a
+// mutex only long enough to append; user code runs on the dispatch goroutine.
+type eventDispatcher struct {
+	handlers Handlers
+	mu       sync.Mutex
+	ready    *sync.Cond
+	queue    []func()
+	closed   bool
+}
+
+func newEventDispatcher(handlers Handlers) *eventDispatcher {
+	d := &eventDispatcher{handlers: handlers}
+	d.ready = sync.NewCond(&d.mu)
+	go d.run()
+	return d
+}
+
+func (d *eventDispatcher) enqueue(callback func()) {
+	if d == nil || callback == nil {
+		return
+	}
+	d.mu.Lock()
+	if !d.closed {
+		d.queue = append(d.queue, callback)
+		d.ready.Signal()
+	}
+	d.mu.Unlock()
+}
+
+func (d *eventDispatcher) reportError(err error) {
+	if err == nil || d == nil || d.handlers.OnError == nil {
+		return
+	}
+	d.enqueue(func() { d.handlers.OnError(err) })
+}
+
+func (d *eventDispatcher) close() {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	if !d.closed {
+		d.closed = true
+		d.ready.Broadcast()
+	}
+	d.mu.Unlock()
+}
+
+func (d *eventDispatcher) run() {
+	for {
+		d.mu.Lock()
+		for len(d.queue) == 0 && !d.closed {
+			d.ready.Wait()
+		}
+		if len(d.queue) == 0 && d.closed {
+			d.mu.Unlock()
+			return
+		}
+		callback := d.queue[0]
+		d.queue[0] = nil
+		d.queue = d.queue[1:]
+		d.mu.Unlock()
+		d.call(callback)
+	}
+}
+
+func (d *eventDispatcher) call(callback func()) {
+	defer func() {
+		if recovered := recover(); recovered != nil && d.handlers.OnError != nil {
+			// OnError runs here rather than being re-enqueued behind later events.
+			func() {
+				defer func() { _ = recover() }()
+				d.handlers.OnError(fmt.Errorf("FIX event handler panic: %v", recovered))
+			}()
+		}
+	}()
+	callback()
 }

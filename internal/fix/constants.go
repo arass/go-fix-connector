@@ -34,10 +34,12 @@ const (
 	TagOpenClose             = tag.OpenClose
 	TagExecInst              = tag.ExecInst
 	TagExecType              = tag.ExecType
+	TagExecID                = tag.ExecID
 	TagOrdStatus             = tag.OrdStatus
 	TagCumQty                = tag.CumQty
 	TagLeavesQty             = tag.LeavesQty
 	TagAvgPx                 = tag.AvgPx
+	TagLastQty               = tag.LastQty
 	TagText                  = tag.Text
 	TagOrigClOrdID           = tag.OrigClOrdID
 	TagRefSeqNum             = tag.RefSeqNum

@@ -16,6 +16,8 @@ type Handlers = internalfix.Handlers
 type ExecutionReport = internalfix.ExecutionReport
 type OrderCancelReject = internalfix.OrderCancelReject
 type SessionReject = internalfix.SessionReject
+type SessionEvent = internalfix.SessionEvent
+type UnhandledMessage = internalfix.UnhandledMessage
 
 // Only values needed to construct the supported requests are re-exported.
 // Raw FIX tags, message types, and engine implementation constants stay private.

@@ -77,6 +77,9 @@ client, err := fix.NewClient(settings, fix.WithHandlers(fix.Handlers{
 		// OrigClOrdID, and OrderID rather than callback arrival order.
 		log.Printf("order %s server ID %s status %s", report.ClOrdID, report.OrderID, report.OrdStatus)
 	},
+	OnError: func(err error) {
+		log.Printf("malformed FIX event or handler error: %v", err)
+	},
 }))
 if err != nil {
 	log.Fatal(err)
@@ -128,6 +131,10 @@ import (
 
 Logging on is passive: the library does not submit demonstration or test orders
 automatically.
+
+Event handlers run on one ordered dispatcher rather than quickfixgo's receive
+callback. A slow handler therefore does not stop network message processing,
+although handlers should still return promptly to prevent an event backlog.
 
 ### Certification Test Runner
 To run the full suite of 50 scenarios:

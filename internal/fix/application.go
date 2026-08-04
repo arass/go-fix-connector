@@ -25,6 +25,7 @@ type Application struct {
 	loggedOn    bool
 	stateChange chan struct{}
 	handlers    Handlers
+	dispatcher  *eventDispatcher
 }
 
 // NewApplication creates a new instance of our FIX application logic.
@@ -34,6 +35,7 @@ func NewApplication(handlers ...Handlers) *Application {
 	}
 	if len(handlers) > 0 {
 		app.handlers = handlers[0]
+		app.dispatcher = newEventDispatcher(handlers[0])
 	}
 	return app
 }
@@ -48,16 +50,29 @@ func (a *Application) OnCreate(sessionID quickfix.SessionID) {
 }
 
 // OnLogon is called when we successfully connect and authenticate with the server.
-// This is where we start our business logic (sending orders).
 func (a *Application) OnLogon(sessionID quickfix.SessionID) {
 	log.Printf("Connection: Logged On to %s", sessionID)
 	a.setConnectionState(sessionID, true)
+	if a.handlers.OnLogon != nil {
+		event := SessionEvent{ReceivedAt: time.Now().UTC(), SessionID: sessionID}
+		a.dispatcher.enqueue(func() { a.handlers.OnLogon(event) })
+	}
 }
 
 // OnLogout is called when we disconnect from the server.
 func (a *Application) OnLogout(sessionID quickfix.SessionID) {
 	a.setConnectionState(sessionID, false)
 	log.Printf("Connection: Logged Out from %s", sessionID)
+	if a.handlers.OnLogout != nil {
+		event := SessionEvent{ReceivedAt: time.Now().UTC(), SessionID: sessionID}
+		a.dispatcher.enqueue(func() { a.handlers.OnLogout(event) })
+	}
+}
+
+// Close drains and stops the event dispatcher. The public Client calls this
+// during shutdown after quickfixgo has stopped producing callbacks.
+func (a *Application) Close() {
+	a.dispatcher.close()
 }
 
 // WaitForLogon blocks until the FIX engine reports a successful logon or the
@@ -129,6 +144,7 @@ func (a *Application) FromAdmin(msg *quickfix.Message, sessionID quickfix.Sessio
 	// 1. Get the Message Type to decide how to handle it
 	msgType, err := msg.Header.GetString(TagMsgType)
 	if err != nil {
+		a.dispatcher.reportError(fmt.Errorf("admin message is missing MsgType(35): %w", err))
 		return nil
 	}
 
@@ -136,9 +152,10 @@ func (a *Application) FromAdmin(msg *quickfix.Message, sessionID quickfix.Sessio
 	switch msgType {
 	case MsgTypeReject:
 		// Tag 35 = 3: The server is rejecting a session-level message (like an unauthorized order)
-		reject := parseSessionReject(msg, sessionID)
+		reject, parseErr := parseSessionReject(msg, sessionID, time.Now().UTC())
+		a.dispatcher.reportError(parseErr)
 		if a.handlers.OnSessionReject != nil {
-			a.handlers.OnSessionReject(reject)
+			a.dispatcher.enqueue(func() { a.handlers.OnSessionReject(reject) })
 		} else {
 			printReject(msg)
 		}
@@ -146,7 +163,12 @@ func (a *Application) FromAdmin(msg *quickfix.Message, sessionID quickfix.Sessio
 		// Tag 35 = 0: Heartbeat. We do nothing and don't log it to avoid clutter.
 		return nil
 	default:
-		log.Printf("Admin: Received Admin Message: %s", msg.String())
+		if msgType != MsgTypeLogon && a.handlers.OnUnhandledMessage != nil {
+			event := UnhandledMessage{ReceivedAt: time.Now().UTC(), SessionID: sessionID, MsgType: msgType, Raw: msg.String()}
+			a.dispatcher.enqueue(func() { a.handlers.OnUnhandledMessage(event) })
+		} else {
+			log.Printf("Admin: Received Admin Message: %s", msg.String())
+		}
 	}
 	return nil
 }
@@ -157,7 +179,7 @@ func (a *Application) FromApp(msg *quickfix.Message, sessionID quickfix.SessionI
 	// 1. Get the Message Type to decide how to handle it
 	msgType, err := msg.Header.GetString(TagMsgType)
 	if err != nil {
-		log.Printf("Error: Could not read MsgType")
+		a.dispatcher.reportError(fmt.Errorf("application message is missing MsgType(35): %w", err))
 		return nil
 	}
 
@@ -165,23 +187,29 @@ func (a *Application) FromApp(msg *quickfix.Message, sessionID quickfix.SessionI
 	switch msgType {
 	case MsgTypeExecutionReport:
 		// Tag 35 = 8: The server is updating us on an order
-		report := parseExecutionReport(msg, sessionID)
+		report, parseErr := parseExecutionReport(msg, sessionID, time.Now().UTC())
+		a.dispatcher.reportError(parseErr)
 		if a.handlers.OnExecutionReport != nil {
-			a.handlers.OnExecutionReport(report)
+			a.dispatcher.enqueue(func() { a.handlers.OnExecutionReport(report) })
 		} else {
 			printExecutionReport(msg)
 		}
 	case MsgTypeOrderCancelReject:
 		// Tag 35 = 9: The server rejected a cancel request
-		reject := parseOrderCancelReject(msg, sessionID)
+		reject, parseErr := parseOrderCancelReject(msg, sessionID, time.Now().UTC())
+		a.dispatcher.reportError(parseErr)
 		if a.handlers.OnOrderCancelReject != nil {
-			a.handlers.OnOrderCancelReject(reject)
+			a.dispatcher.enqueue(func() { a.handlers.OnOrderCancelReject(reject) })
 		} else {
 			printOrderCancelReject(msg)
 		}
 	default:
-		// Any other message we don't explicitly handle
-		log.Printf("Info: Received generic message: %s", msg.String())
+		if a.handlers.OnUnhandledMessage != nil {
+			event := UnhandledMessage{ReceivedAt: time.Now().UTC(), SessionID: sessionID, MsgType: msgType, Raw: msg.String()}
+			a.dispatcher.enqueue(func() { a.handlers.OnUnhandledMessage(event) })
+		} else {
+			log.Printf("Info: Received generic message: %s", msg.String())
+		}
 	}
 	return nil
 }

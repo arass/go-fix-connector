@@ -142,12 +142,13 @@ func TestValidateOrderRefRequiresExplicitIdentity(t *testing.T) {
 }
 
 func TestExecutionReportsAreCorrelatedByMessageIDsNotArrivalOrder(t *testing.T) {
-	var received []ExecutionReport
+	received := make(chan ExecutionReport, 2)
 	app := NewApplication(Handlers{
 		OnExecutionReport: func(report ExecutionReport) {
-			received = append(received, report)
+			received <- report
 		},
 	})
+	defer app.Close()
 	sessionID := quickfix.SessionID{BeginString: "FIX.4.4", SenderCompID: "SENDER", TargetCompID: "TARGET"}
 
 	// Deliver the second order's response first. This is normal in a real-time
@@ -155,34 +156,115 @@ func TestExecutionReportsAreCorrelatedByMessageIDsNotArrivalOrder(t *testing.T) 
 	app.FromApp(executionReportMessage("ORD-2", "SERVER-2"), sessionID)
 	app.FromApp(executionReportMessage("ORD-1", "SERVER-1"), sessionID)
 
-	if len(received) != 2 {
-		t.Fatalf("received %d reports; want 2", len(received))
+	first := receiveExecutionReport(t, received)
+	second := receiveExecutionReport(t, received)
+	if first.ClOrdID != "ORD-2" || first.OrderID != "SERVER-2" {
+		t.Fatalf("first report correlation = %#v; want ORD-2/SERVER-2", first)
 	}
-	if received[0].ClOrdID != "ORD-2" || received[0].OrderID != "SERVER-2" {
-		t.Fatalf("first report correlation = %#v; want ORD-2/SERVER-2", received[0])
+	if first.ExecID != "EXEC-ORD-2" || first.ReceivedAt.IsZero() || first.Raw == "" {
+		t.Fatalf("first report is missing execution metadata: %#v", first)
 	}
-	if received[1].ClOrdID != "ORD-1" || received[1].OrderID != "SERVER-1" {
-		t.Fatalf("second report correlation = %#v; want ORD-1/SERVER-1", received[1])
+	if second.ClOrdID != "ORD-1" || second.OrderID != "SERVER-1" {
+		t.Fatalf("second report correlation = %#v; want ORD-1/SERVER-1", second)
 	}
 }
 
 func TestCancelRejectRetainsRequestAndOriginalOrderIDs(t *testing.T) {
-	var received OrderCancelReject
+	received := make(chan OrderCancelReject, 1)
 	app := NewApplication(Handlers{
 		OnOrderCancelReject: func(reject OrderCancelReject) {
-			received = reject
+			received <- reject
 		},
 	})
+	defer app.Close()
 	msg := quickfix.NewMessage()
 	msg.Header.SetField(TagMsgType, quickfix.FIXString(MsgTypeOrderCancelReject))
 	msg.Body.SetField(TagClOrdID, quickfix.FIXString("CAN-200"))
 	msg.Body.SetField(TagOrigClOrdID, quickfix.FIXString("ORD-100"))
 	msg.Body.SetField(TagOrderID, quickfix.FIXString("SERVER-50"))
+	msg.Body.SetField(TagOrdStatus, quickfix.FIXString("0"))
 
 	app.FromApp(msg, quickfix.SessionID{})
 
-	if received.ClOrdID != "CAN-200" || received.OrigClOrdID != "ORD-100" || received.OrderID != "SERVER-50" {
-		t.Fatalf("cancel reject correlation = %#v", received)
+	reject := receiveCancelReject(t, received)
+	if reject.ClOrdID != "CAN-200" || reject.OrigClOrdID != "ORD-100" || reject.OrderID != "SERVER-50" {
+		t.Fatalf("cancel reject correlation = %#v", reject)
+	}
+}
+
+func TestMalformedExecutionReportProducesObservableError(t *testing.T) {
+	errorsReceived := make(chan error, 1)
+	app := NewApplication(Handlers{OnError: func(err error) { errorsReceived <- err }})
+	defer app.Close()
+
+	msg := quickfix.NewMessage()
+	msg.Header.SetField(TagMsgType, quickfix.FIXString(MsgTypeExecutionReport))
+	app.FromApp(msg, quickfix.SessionID{})
+
+	select {
+	case err := <-errorsReceived:
+		if err == nil {
+			t.Fatal("OnError received nil")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for malformed-message error")
+	}
+}
+
+func TestSlowHandlerDoesNotBlockReceivePath(t *testing.T) {
+	handlerStarted := make(chan struct{})
+	releaseHandler := make(chan struct{})
+	app := NewApplication(Handlers{OnExecutionReport: func(ExecutionReport) {
+		close(handlerStarted)
+		<-releaseHandler
+	}})
+	defer app.Close()
+
+	startedAt := time.Now()
+	app.FromApp(executionReportMessage("ORD-1", "SERVER-1"), quickfix.SessionID{})
+	if elapsed := time.Since(startedAt); elapsed > 100*time.Millisecond {
+		t.Fatalf("FromApp blocked on user handler for %s", elapsed)
+	}
+
+	select {
+	case <-handlerStarted:
+		close(releaseHandler)
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for event handler")
+	}
+}
+
+func TestLifecycleAndUnhandledEventsRemainOrdered(t *testing.T) {
+	received := make(chan string, 3)
+	app := NewApplication(Handlers{
+		OnLogon:  func(SessionEvent) { received <- "logon" },
+		OnLogout: func(SessionEvent) { received <- "logout" },
+		OnUnhandledMessage: func(event UnhandledMessage) {
+			if event.MsgType != "Z" || event.Raw == "" {
+				received <- "invalid-unhandled"
+				return
+			}
+			received <- "unhandled"
+		},
+	})
+	defer app.Close()
+
+	sessionID := quickfix.SessionID{BeginString: "FIX.4.4", SenderCompID: "SENDER", TargetCompID: "TARGET"}
+	app.OnLogon(sessionID)
+	msg := quickfix.NewMessage()
+	msg.Header.SetField(TagMsgType, quickfix.FIXString("Z"))
+	app.FromApp(msg, sessionID)
+	app.OnLogout(sessionID)
+
+	for index, want := range []string{"logon", "unhandled", "logout"} {
+		select {
+		case got := <-received:
+			if got != want {
+				t.Fatalf("event %d = %q; want %q", index, got, want)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for event %d (%s)", index, want)
+		}
 	}
 }
 
@@ -191,9 +273,32 @@ func executionReportMessage(clOrdID string, orderID string) *quickfix.Message {
 	msg.Header.SetField(TagMsgType, quickfix.FIXString(MsgTypeExecutionReport))
 	msg.Body.SetField(TagClOrdID, quickfix.FIXString(clOrdID))
 	msg.Body.SetField(TagOrderID, quickfix.FIXString(orderID))
+	msg.Body.SetField(TagExecID, quickfix.FIXString("EXEC-"+clOrdID))
 	msg.Body.SetField(TagExecType, quickfix.FIXString(ExecTypeNew))
 	msg.Body.SetField(TagOrdStatus, quickfix.FIXString("0"))
 	return msg
+}
+
+func receiveExecutionReport(t *testing.T, reports <-chan ExecutionReport) ExecutionReport {
+	t.Helper()
+	select {
+	case report := <-reports:
+		return report
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for execution report")
+		return ExecutionReport{}
+	}
+}
+
+func receiveCancelReject(t *testing.T, rejects <-chan OrderCancelReject) OrderCancelReject {
+	t.Helper()
+	select {
+	case reject := <-rejects:
+		return reject
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for cancel reject")
+		return OrderCancelReject{}
+	}
 }
 
 // Example of how you might test message handling in the future

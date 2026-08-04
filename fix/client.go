@@ -169,6 +169,7 @@ func (c *Client) Stop() {
 	if started {
 		c.initiator.Stop()
 	}
+	c.application.Close()
 }
 
 // SendOrder submits one supported single-leg order and returns the reference
