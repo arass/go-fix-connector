@@ -66,7 +66,34 @@ mkdir -p log store
 echo "System: Downloading dependencies (go mod tidy)..."
 go mod tidy
 
-# 6. Run the Application
+# 6. Verify that Go will compile the FIX package from this checkout.
+# Refuse to connect if a module-path mismatch would use an older downloaded
+# package from Go's module cache.
+expected_module="github.com/arass/fix-protocol-go-example"
+actual_module="$(go list -m -f '{{.Path}}')"
+
+if [ "$actual_module" != "$expected_module" ]; then
+    echo "Critical Error: Unexpected Go module path: $actual_module"
+    echo "Expected: $expected_module"
+    echo "Refusing to start a live FIX session."
+    exit 1
+fi
+
+expected_fix_dir="$(cd "$(dirname "$0")/fix" && pwd -P)"
+resolved_fix_dir="$(go list -f '{{.Dir}}' "$expected_module/fix")"
+resolved_fix_dir="$(cd "$resolved_fix_dir" && pwd -P)"
+
+if [ "$resolved_fix_dir" != "$expected_fix_dir" ]; then
+    echo "Critical Error: The FIX package resolved outside this checkout."
+    echo "Resolved: $resolved_fix_dir"
+    echo "Expected: $expected_fix_dir"
+    echo "Refusing to start a live FIX session."
+    exit 1
+fi
+
+echo "System: Verified local FIX package: $resolved_fix_dir"
+
+# 7. Run the Application
 #    "$@" passes all arguments from this script directly to the go run command.
 echo "System: Starting application with args: $@"
 echo "-----------------------------------------------------------------------------"
