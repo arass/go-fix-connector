@@ -268,6 +268,38 @@ func TestLifecycleAndUnhandledEventsRemainOrdered(t *testing.T) {
 	}
 }
 
+func TestDrainEventsWaitsAndHonorsContext(t *testing.T) {
+	handlerStarted := make(chan struct{})
+	releaseHandler := make(chan struct{})
+	app := NewApplication(Handlers{OnExecutionReport: func(ExecutionReport) {
+		close(handlerStarted)
+		<-releaseHandler
+	}})
+
+	app.FromApp(executionReportMessage("ORD-1", "SERVER-1"), quickfix.SessionID{})
+	select {
+	case <-handlerStarted:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for handler to start")
+	}
+	app.Close()
+
+	timeoutContext, cancelTimeout := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	if err := app.DrainEvents(timeoutContext); err == nil {
+		cancelTimeout()
+		close(releaseHandler)
+		t.Fatal("DrainEvents returned before the active handler finished")
+	}
+	cancelTimeout()
+
+	close(releaseHandler)
+	drainContext, cancelDrain := context.WithTimeout(context.Background(), time.Second)
+	defer cancelDrain()
+	if err := app.DrainEvents(drainContext); err != nil {
+		t.Fatalf("DrainEvents returned an error after releasing handler: %v", err)
+	}
+}
+
 func executionReportMessage(clOrdID string, orderID string) *quickfix.Message {
 	msg := quickfix.NewMessage()
 	msg.Header.SetField(TagMsgType, quickfix.FIXString(MsgTypeExecutionReport))

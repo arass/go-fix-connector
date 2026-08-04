@@ -75,6 +75,12 @@ func (a *Application) Close() {
 	a.dispatcher.close()
 }
 
+// DrainEvents waits until every event already accepted by the dispatcher has
+// finished running, or until the caller cancels the context.
+func (a *Application) DrainEvents(ctx context.Context) error {
+	return a.dispatcher.drain(ctx)
+}
+
 // WaitForLogon blocks until the FIX engine reports a successful logon or the
 // caller's context is canceled. It is used by the small public API package.
 func (a *Application) WaitForLogon(ctx context.Context) error {

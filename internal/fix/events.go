@@ -1,6 +1,7 @@
 package fix
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"sync"
@@ -168,10 +169,14 @@ type eventDispatcher struct {
 	ready    *sync.Cond
 	queue    []func()
 	closed   bool
+	idle     bool
+	idleChan chan struct{}
 }
 
 func newEventDispatcher(handlers Handlers) *eventDispatcher {
-	d := &eventDispatcher{handlers: handlers}
+	idleChan := make(chan struct{})
+	close(idleChan)
+	d := &eventDispatcher{handlers: handlers, idle: true, idleChan: idleChan}
 	d.ready = sync.NewCond(&d.mu)
 	go d.run()
 	return d
@@ -183,10 +188,38 @@ func (d *eventDispatcher) enqueue(callback func()) {
 	}
 	d.mu.Lock()
 	if !d.closed {
+		if d.idle {
+			d.idle = false
+			d.idleChan = make(chan struct{})
+		}
 		d.queue = append(d.queue, callback)
 		d.ready.Signal()
 	}
 	d.mu.Unlock()
+}
+
+func (d *eventDispatcher) drain(ctx context.Context) error {
+	if d == nil {
+		return nil
+	}
+	if ctx == nil {
+		return fmt.Errorf("event drain requires a non-nil context")
+	}
+
+	d.mu.Lock()
+	if d.idle {
+		d.mu.Unlock()
+		return nil
+	}
+	idleChan := d.idleChan
+	d.mu.Unlock()
+
+	select {
+	case <-idleChan:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (d *eventDispatcher) reportError(err error) {
@@ -223,6 +256,13 @@ func (d *eventDispatcher) run() {
 		d.queue = d.queue[1:]
 		d.mu.Unlock()
 		d.call(callback)
+
+		d.mu.Lock()
+		if len(d.queue) == 0 && !d.idle {
+			d.idle = true
+			close(d.idleChan)
+		}
+		d.mu.Unlock()
 	}
 }
 

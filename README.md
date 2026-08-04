@@ -115,6 +115,19 @@ if _, err := client.SendCancelOrder(fix.CancelOrderParams{Order: order}); err !=
 }
 ```
 
+When shutting down, call `Stop` first and then drain final callbacks with a
+deadline if the application must observe every queued event:
+
+```go
+client.Stop()
+
+drainCtx, cancelDrain := context.WithTimeout(context.Background(), 5*time.Second)
+defer cancelDrain()
+if err := client.DrainEvents(drainCtx); err != nil {
+	log.Printf("event drain incomplete: %v", err)
+}
+```
+
 Imports for the example:
 
 ```go

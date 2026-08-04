@@ -172,6 +172,13 @@ func (c *Client) Stop() {
 	c.application.Close()
 }
 
+// DrainEvents waits for queued event handlers to finish. Call it after Stop
+// when the application must observe final FIX callbacks before exiting. A
+// context deadline prevents a stuck user handler from blocking forever.
+func (c *Client) DrainEvents(ctx context.Context) error {
+	return c.application.DrainEvents(ctx)
+}
+
 // SendOrder submits one supported single-leg order and returns the reference
 // required by status, replace, and cancel requests.
 func (c *Client) SendOrder(params OrderParams) (OrderRef, error) {
