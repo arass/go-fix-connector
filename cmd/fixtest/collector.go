@@ -7,6 +7,7 @@ package main
 import (
 	"fmt"
 	"log"
+	"sort"
 	"sync"
 	"time"
 )
@@ -208,6 +209,40 @@ func (c *certificationCollector) finalize(now time.Time) []scenarioResult {
 		results = append(results, *result)
 	}
 	return results
+}
+
+// logSummary finalizes silent scenarios and prints one deterministic run-wide
+// summary. It deliberately does not terminate the process: all scenarios have
+// already had an opportunity to run, and main can stop the FIX client normally.
+func (c *certificationCollector) logSummary(now time.Time) {
+	results := c.finalize(now)
+	sort.Slice(results, func(i, j int) bool {
+		return results[i].Definition.ID < results[j].Definition.ID
+	})
+
+	counts := map[scenarioStatus]int{}
+	for _, result := range results {
+		counts[result.Status]++
+		log.Printf(
+			"Certification RESULT %-7s %s (%s): %s",
+			result.Status,
+			result.Definition.ID,
+			result.Definition.Name,
+			resultHistory(&result),
+		)
+	}
+
+	c.mu.Lock()
+	unmatchedCount := len(c.unmatched)
+	c.mu.Unlock()
+	log.Printf(
+		"Certification SUMMARY: passed=%d failed=%d timed_out=%d pending=%d unmatched=%d",
+		counts[scenarioPassed],
+		counts[scenarioFailed],
+		counts[scenarioTimedOut],
+		counts[scenarioPending],
+		unmatchedCount,
+	)
 }
 
 func missingRequiredEvents(result *scenarioResult) []certificationEventKind {

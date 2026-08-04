@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -56,10 +57,11 @@ func main() {
 	// 3. Create the public FIX client. Logging on is now always passive; no
 	// special test-mode flag is needed to suppress stray demonstration orders.
 	logFactory := &ConsoleLogFactory{}
+	collector := newCertificationCollector()
 	client, err := fix.NewClient(
 		appSettings,
 		fix.WithLogFactory(logFactory),
-		fix.WithHandlers(newCertificationHandlers()),
+		fix.WithHandlers(newCertificationHandlers(collector)),
 	)
 	if err != nil {
 		log.Fatalf("Critical Error: Could not create FIX client: %s", err)
@@ -76,9 +78,10 @@ func main() {
 		log.Printf("TestRunner: ACCOUNT_NUMBER is not set; using certification account %q", account)
 	}
 	app := &certificationClient{
-		Client:   client,
-		account:  account,
-		idPrefix: fmt.Sprintf("%d", time.Now().UTC().UnixNano()),
+		Client:    client,
+		account:   account,
+		idPrefix:  fmt.Sprintf("%d", time.Now().UTC().UnixNano()),
+		collector: collector,
 	}
 
 	// 4. Wait for Logon before starting tests
@@ -115,6 +118,17 @@ func main() {
 
 	log.Println("TestRunner: Stopping FIX Client...")
 	client.Stop()
+
+	// Stop prevents new events from entering the dispatcher. Drain then waits
+	// for every already-queued certification handler before evaluating the run,
+	// so a final response cannot be mistaken for a timeout merely because its
+	// asynchronous handler had not executed yet.
+	drainContext, cancelDrain := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelDrain()
+	if err := client.DrainEvents(drainContext); err != nil {
+		log.Printf("TestRunner: FIX event drain did not complete: %s", err)
+	}
+	collector.logSummary(time.Now().UTC())
 }
 
 // waitNext handles the pause between cases, supporting both automatic delay and interactive mode.
@@ -137,11 +151,39 @@ type certificationClient struct {
 	account   string
 	idPrefix  string
 	idCounter atomic.Uint64
+	collector *certificationCollector
+
+	// scenarioMu protects the send-side scenario context. It is never used to
+	// correlate responses; inbound correlation uses the IDs registered below.
+	scenarioMu      sync.RWMutex
+	currentScenario *scenarioDefinition
+}
+
+// beginScenario places the editable expectation immediately beside the test
+// request while preserving the existing interactive/automatic pacing.
+func (c *certificationClient) beginScenario(reader *bufio.Reader, scenario scenarioDefinition) {
+	waitNext(reader, fmt.Sprintf("Scenario %s: %s", scenario.ID, scenario.Name))
+	c.scenarioMu.Lock()
+	c.currentScenario = &scenario
+	c.scenarioMu.Unlock()
+}
+
+func (c *certificationClient) registerCurrentScenario(clientOrderID string) error {
+	c.scenarioMu.RLock()
+	scenario := c.currentScenario
+	c.scenarioMu.RUnlock()
+	if scenario == nil {
+		return fmt.Errorf("certification expectation is missing for request %s", clientOrderID)
+	}
+	return c.collector.registerRequest(*scenario, clientOrderID, time.Now().UTC())
 }
 
 func (c *certificationClient) SendOrder(params fix.OrderParams) (fix.OrderRef, error) {
 	if params.ClOrdID == "" {
 		params.ClOrdID = c.nextClientOrderID("ORD")
+	}
+	if err := c.registerCurrentScenario(params.ClOrdID); err != nil {
+		return fix.OrderRef{}, err
 	}
 	params.Account = c.account
 	return c.Client.SendOrder(params)
@@ -151,6 +193,9 @@ func (c *certificationClient) SendMultilegOrder(params fix.MultilegOrderParams) 
 	if params.ClOrdID == "" {
 		params.ClOrdID = c.nextClientOrderID("MLG")
 	}
+	if err := c.registerCurrentScenario(params.ClOrdID); err != nil {
+		return "", err
+	}
 	params.Account = c.account
 	return c.Client.SendMultilegOrder(params)
 }
@@ -159,12 +204,18 @@ func (c *certificationClient) SendCancelOrder(params fix.CancelOrderParams) (str
 	if params.ClOrdID == "" {
 		params.ClOrdID = c.nextClientOrderID("CAN")
 	}
+	if err := c.registerCurrentScenario(params.ClOrdID); err != nil {
+		return "", err
+	}
 	return c.Client.SendCancelOrder(params)
 }
 
 func (c *certificationClient) SendReplaceOrder(params fix.ReplaceOrderParams) (string, error) {
 	if params.ClOrdID == "" {
 		params.ClOrdID = c.nextClientOrderID("REPL")
+	}
+	if err := c.registerCurrentScenario(params.ClOrdID); err != nil {
+		return "", err
 	}
 	return c.Client.SendReplaceOrder(params)
 }
@@ -213,114 +264,114 @@ func sendReplace(client *certificationClient, params fix.ReplaceOrderParams) {
 
 func testSides(app *certificationClient, r *bufio.Reader) {
 	waitNext(r, "--- Group: SIDES ---")
-	waitNext(r, "Scenario 1: Buy AAPL MKT")
+	app.beginScenario(r, scenarioDefinition{ID: "1", Name: "Buy AAPL MKT", Expectation: expectFilled()})
 	app.SendOrder(fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeMarket, TIF: fix.TimeInForceDay})
 
-	waitNext(r, "Scenario 2: Sell AAPL 300 GTC")
+	app.beginScenario(r, scenarioDefinition{ID: "2", Name: "Sell AAPL 300 GTC", Expectation: expectFilled()})
 	app.SendOrder(fix.OrderParams{Symbol: "AAPL", Side: fix.SideSell, Qty: "1", OrdType: fix.OrdTypeLimit, LimitPrice: "300", TIF: fix.TimeInForceGTC})
 
-	waitNext(r, "Scenario 3: Sell Short QQQ 650")
+	app.beginScenario(r, scenarioDefinition{ID: "3", Name: "Sell Short QQQ 650", Expectation: expectFilled()})
 	app.SendOrder(fix.OrderParams{Symbol: "QQQ", Side: fix.SideSellShort, Qty: "1", OrdType: fix.OrdTypeLimit, LimitPrice: "650", TIF: fix.TimeInForceDay})
 }
 
 func testOrderTypes(app *certificationClient, r *bufio.Reader) {
 	waitNext(r, "--- Group: ORDER TYPE ---")
-	waitNext(r, "Scenario 4: MKT - Buy 1 AAPL")
+	app.beginScenario(r, scenarioDefinition{ID: "4", Name: "MKT - Buy 1 AAPL", Expectation: expectFilled()})
 	app.SendOrder(fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeMarket, TIF: fix.TimeInForceDay})
 
-	waitNext(r, "Scenario 5: Stop - Buy 1 BRK.B @ 500")
+	app.beginScenario(r, scenarioDefinition{ID: "5", Name: "Stop - Buy 1 BRK.B @ 500", Expectation: expectRejected()})
 	app.SendOrder(fix.OrderParams{Symbol: "BRK.B", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeStop, StopPrice: "500", TIF: fix.TimeInForceDay})
 
-	waitNext(r, "Scenario 6: Stop Limit - Buy 1 BABA @ 150 STP 150 LMT")
+	app.beginScenario(r, scenarioDefinition{ID: "6", Name: "Stop Limit - Buy 1 BABA @ 150 STP 150 LMT", Expectation: expectAccepted()})
 	app.SendOrder(fix.OrderParams{Symbol: "BABA", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeStopLimit, StopPrice: "150", LimitPrice: "150", TIF: fix.TimeInForceDay})
 
-	waitNext(r, "Scenario 7: Market on close")
+	app.beginScenario(r, scenarioDefinition{ID: "7", Name: "Market on close", Expectation: expectAccepted()})
 	app.SendOrder(fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeMarketOnClose, TIF: fix.TimeInForceDay})
 
-	waitNext(r, "Scenario 8: Limit on close")
+	app.beginScenario(r, scenarioDefinition{ID: "8", Name: "Limit on close", Expectation: expectAccepted()})
 	app.SendOrder(fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeLimitOnClose, LimitPrice: "150", TIF: fix.TimeInForceDay})
 }
 
 func testExecInst(app *certificationClient, r *bufio.Reader) {
 	waitNext(r, "--- Group: EXEC INST ---")
-	waitNext(r, "Scenario 10: Not Held - Buy 100 BKNG MKT")
+	app.beginScenario(r, scenarioDefinition{ID: "10", Name: "Not Held - Buy 100 BKNG MKT", Expectation: expectFilled()})
 	app.SendOrder(fix.OrderParams{Symbol: "BKNG", Side: fix.SideBuy, Qty: "100", OrdType: fix.OrdTypeMarket, TIF: fix.TimeInForceDay, ExecInst: fix.ExecInstNotHeld})
 
-	waitNext(r, "Scenario 11: Held - Buy 1 AAPL MKT")
+	app.beginScenario(r, scenarioDefinition{ID: "11", Name: "Held - Buy 1 AAPL MKT", Expectation: expectFilled()})
 	app.SendOrder(fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeMarket, TIF: fix.TimeInForceDay, ExecInst: fix.ExecInstHeld})
 }
 
 func testSymbology(app *certificationClient, r *bufio.Reader) {
 	waitNext(r, "--- Group: SYMBOLOGY ---")
-	waitNext(r, "Scenario 12: Symbol Suffix - Buy 1 BRK.B @ 500 STP")
+	app.beginScenario(r, scenarioDefinition{ID: "12", Name: "Symbol Suffix - Buy 1 BRK.B @ 500 STP", Expectation: expectRejected()})
 	app.SendOrder(fix.OrderParams{Symbol: "BRK.B", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeStop, StopPrice: "500", TIF: fix.TimeInForceDay})
 }
 
 func testTIF(app *certificationClient, r *bufio.Reader) {
 	waitNext(r, "--- Group: TIF ---")
-	waitNext(r, "Scenario 13: TIF Day - Buy 1 AAPL MKT")
+	app.beginScenario(r, scenarioDefinition{ID: "13", Name: "TIF Day - Buy 1 AAPL MKT", Expectation: expectFilled()})
 	app.SendOrder(fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeMarket, TIF: fix.TimeInForceDay})
 
-	waitNext(r, "Scenario 14: TIF GTC - Sell 1 AAPL 300 GTC")
+	app.beginScenario(r, scenarioDefinition{ID: "14", Name: "TIF GTC - Sell 1 AAPL 300 GTC", Expectation: expectFilled()})
 	app.SendOrder(fix.OrderParams{Symbol: "AAPL", Side: fix.SideSell, Qty: "1", OrdType: fix.OrdTypeLimit, LimitPrice: "300", TIF: fix.TimeInForceGTC})
 
-	waitNext(r, "Scenario 15: TIF IOC - Buy 1 AAPL MKT IOC")
+	app.beginScenario(r, scenarioDefinition{ID: "15", Name: "TIF IOC - Buy 1 AAPL MKT IOC", Expectation: expectRejected()})
 	app.SendOrder(fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeMarket, TIF: fix.TimeInForceIOC})
 
-	waitNext(r, "Scenario 16: TIF FOK - Buy 1 AAPL MKT FOK")
+	app.beginScenario(r, scenarioDefinition{ID: "16", Name: "TIF FOK - Buy 1 AAPL MKT FOK", Expectation: expectFilled()})
 	app.SendOrder(fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeMarket, TIF: fix.TimeInForceFOK})
 }
 
 func testSettlement(app *certificationClient, r *bufio.Reader) {
 	waitNext(r, "--- Group: SETTLEMENT ---")
-	waitNext(r, "Scenario 17: Regular")
+	app.beginScenario(r, scenarioDefinition{ID: "17", Name: "Regular", Expectation: expectFilled()})
 	app.SendOrder(fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeMarket, TIF: fix.TimeInForceDay, SettlTyp: fix.SettlmntTypRegular})
 
-	waitNext(r, "Scenario 18: Cash (Expected: REJECT)")
+	app.beginScenario(r, scenarioDefinition{ID: "18", Name: "Cash", Expectation: expectRejected()})
 	app.SendOrder(fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeMarket, TIF: fix.TimeInForceDay, SettlTyp: fix.SettlmntTypCash})
 
-	waitNext(r, "Scenario 19: Next Day (Expected: REJECT)")
+	app.beginScenario(r, scenarioDefinition{ID: "19", Name: "Next Day", Expectation: expectRejected()})
 	app.SendOrder(fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeMarket, TIF: fix.TimeInForceDay, SettlTyp: fix.SettlmntTypNextDay})
 
-	waitNext(r, "Scenario 20: T+2 (Expected: REJECT)")
+	app.beginScenario(r, scenarioDefinition{ID: "20", Name: "T+2", Expectation: expectRejected()})
 	app.SendOrder(fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeMarket, TIF: fix.TimeInForceDay, SettlTyp: fix.SettlmntTypTplus2})
 
-	waitNext(r, "Scenario 21: T+3 (Expected: REJECT)")
+	app.beginScenario(r, scenarioDefinition{ID: "21", Name: "T+3", Expectation: expectRejected()})
 	app.SendOrder(fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeMarket, TIF: fix.TimeInForceDay, SettlTyp: fix.SettlmntTypTplus3})
 
-	waitNext(r, "Scenario 22: T+4 (Expected: REJECT)")
+	app.beginScenario(r, scenarioDefinition{ID: "22", Name: "T+4", Expectation: expectRejected()})
 	app.SendOrder(fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeMarket, TIF: fix.TimeInForceDay, SettlTyp: fix.SettlmntTypTplus4})
 
-	waitNext(r, "Scenario 23: Future (Expected: REJECT)")
+	app.beginScenario(r, scenarioDefinition{ID: "23", Name: "Future", Expectation: expectRejected()})
 	app.SendOrder(fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeMarket, TIF: fix.TimeInForceDay, SettlTyp: fix.SettlmntTypFuture})
 
-	waitNext(r, "Scenario 24: When Issued (Expected: REJECT)")
+	app.beginScenario(r, scenarioDefinition{ID: "24", Name: "When Issued", Expectation: expectRejected()})
 	app.SendOrder(fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeMarket, TIF: fix.TimeInForceDay, SettlTyp: fix.SettlmntTypWhenIssued})
 
-	waitNext(r, "Scenario 25: Sellers Option (Expected: REJECT)")
+	app.beginScenario(r, scenarioDefinition{ID: "25", Name: "Sellers Option", Expectation: expectRejected()})
 	app.SendOrder(fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeMarket, TIF: fix.TimeInForceDay, SettlTyp: fix.SettlmntTypSellersOption})
 
-	waitNext(r, "Scenario 26: T+5 (Expected: REJECT)")
+	app.beginScenario(r, scenarioDefinition{ID: "26", Name: "T+5", Expectation: expectRejected()})
 	app.SendOrder(fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeMarket, TIF: fix.TimeInForceDay, SettlTyp: fix.SettlmntTypTplus5})
 }
 
 func testFractional(app *certificationClient, r *bufio.Reader) {
 	waitNext(r, "--- Group: FRACTIONAL ---")
-	waitNext(r, "Scenario 38: Fractional MKT Buy .25 AMZN")
+	app.beginScenario(r, scenarioDefinition{ID: "38", Name: "Fractional MKT Buy .25 AMZN", Expectation: expectPartialFill()})
 	app.SendOrder(fix.OrderParams{Symbol: "AMZN", Side: fix.SideBuy, Qty: ".25", OrdType: fix.OrdTypeMarket, IsFractional: true})
 
-	waitNext(r, "Scenario 39: Fractional LMT Buy .99 TSLA @ 400")
+	app.beginScenario(r, scenarioDefinition{ID: "39", Name: "Fractional LMT Buy .99 TSLA @ 400", Expectation: expectPartialFill()})
 	app.SendOrder(fix.OrderParams{Symbol: "TSLA", Side: fix.SideBuy, Qty: ".99", OrdType: fix.OrdTypeLimit, LimitPrice: "400", IsFractional: true})
 
-	waitNext(r, "Scenario 40: Fractional GTC Buy .50 TSLA @ 401 LMT GTC")
+	app.beginScenario(r, scenarioDefinition{ID: "40", Name: "Fractional GTC Buy .50 TSLA @ 401 LMT GTC", Expectation: expectRejected()})
 	app.SendOrder(fix.OrderParams{Symbol: "TSLA", Side: fix.SideBuy, Qty: ".50", OrdType: fix.OrdTypeLimit, LimitPrice: "401", TIF: fix.TimeInForceGTC, IsFractional: true})
 
-	waitNext(r, "Scenario 41: Cancel Fractional Order")
+	app.beginScenario(r, scenarioDefinition{ID: "41", Name: "Cancel Fractional Order", Expectation: expectCancelRejected()})
 	order := sendOrder(app, fix.OrderParams{Symbol: "TSLA", Side: fix.SideBuy, Qty: ".50", OrdType: fix.OrdTypeLimit, LimitPrice: "401", TIF: fix.TimeInForceGTC, IsFractional: true})
 	waitNext(r, "Confirm Cancel Fractional")
 	sendCancel(app, order)
 
-	waitNext(r, "Scenario 42: Replace Fractional Order")
+	app.beginScenario(r, scenarioDefinition{ID: "42", Name: "Replace Fractional Order", Expectation: expectCancelRejected()})
 	order = sendOrder(app, fix.OrderParams{Symbol: "TSLA", Side: fix.SideBuy, Qty: ".10", OrdType: fix.OrdTypeLimit, LimitPrice: "402", IsFractional: true})
 	waitNext(r, "Confirm Replace Fractional")
 	sendReplace(app, fix.ReplaceOrderParams{Order: order, Qty: ".10", OrdType: fix.OrdTypeLimit, LimitPrice: "403"})
@@ -328,21 +379,21 @@ func testFractional(app *certificationClient, r *bufio.Reader) {
 
 func testNotional(app *certificationClient, r *bufio.Reader) {
 	waitNext(r, "--- Group: NOTIONAL ---")
-	waitNext(r, "Scenario 43: Notional MKT Buy $100 TSLA")
+	app.beginScenario(r, scenarioDefinition{ID: "43", Name: "Notional MKT Buy $100 TSLA", Expectation: expectAccepted()})
 	app.SendOrder(fix.OrderParams{Symbol: "TSLA", Side: fix.SideBuy, Notional: "100", OrdType: fix.OrdTypeMarket})
 
-	waitNext(r, "Scenario 44: Notional LMT Buy $135 TSLA @ 500")
+	app.beginScenario(r, scenarioDefinition{ID: "44", Name: "Notional LMT Buy $135 TSLA @ 500", Expectation: expectRejected()})
 	app.SendOrder(fix.OrderParams{Symbol: "TSLA", Side: fix.SideBuy, Notional: "135", OrdType: fix.OrdTypeLimit, LimitPrice: "500"})
 
-	waitNext(r, "Scenario 45: Notional GTC Buy $150 TSLA @ 450 LMT")
+	app.beginScenario(r, scenarioDefinition{ID: "45", Name: "Notional GTC Buy $150 TSLA @ 450 LMT", Expectation: expectCanceled(false)})
 	app.SendOrder(fix.OrderParams{Symbol: "TSLA", Side: fix.SideBuy, Notional: "150", OrdType: fix.OrdTypeLimit, LimitPrice: "450", TIF: fix.TimeInForceGTC})
 
-	waitNext(r, "Scenario 46: Cancel Notional Order")
+	app.beginScenario(r, scenarioDefinition{ID: "46", Name: "Cancel Notional Order", Expectation: expectAccepted()})
 	order := sendOrder(app, fix.OrderParams{Symbol: "TSLA", Side: fix.SideBuy, Notional: "175", OrdType: fix.OrdTypeMarket})
 	waitNext(r, "Confirm Cancel Notional")
 	sendCancel(app, order)
 
-	waitNext(r, "Scenario 47: Replace Notional Order")
+	app.beginScenario(r, scenarioDefinition{ID: "47", Name: "Replace Notional Order", Expectation: expectCancelRejected()})
 	order = sendOrder(app, fix.OrderParams{Symbol: "TSLA", Side: fix.SideBuy, Notional: "180", OrdType: fix.OrdTypeMarket})
 	waitNext(r, "Confirm Replace Notional")
 	sendReplace(app, fix.ReplaceOrderParams{Order: order, Notional: "180", OrdType: fix.OrdTypeMarket})
@@ -350,19 +401,19 @@ func testNotional(app *certificationClient, r *bufio.Reader) {
 
 func testExtendedHours(app *certificationClient, r *bufio.Reader) {
 	waitNext(r, "--- Group: EXTENDED HOURS ---")
-	waitNext(r, "Scenario 48: AM Only DIA")
+	app.beginScenario(r, scenarioDefinition{ID: "48", Name: "AM Only DIA", Expectation: expectRejected()})
 	app.SendOrder(fix.OrderParams{Symbol: "DIA", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeLimit, LimitPrice: "450", TradingSes: fix.TradingSessionAM})
 
-	waitNext(r, "Scenario 49: PM Only DIA")
+	app.beginScenario(r, scenarioDefinition{ID: "49", Name: "PM Only DIA", Expectation: expectAccepted()})
 	app.SendOrder(fix.OrderParams{Symbol: "DIA", Side: fix.SideBuy, Qty: "2", OrdType: fix.OrdTypeLimit, LimitPrice: "451", TradingSes: fix.TradingSessionPM})
 
-	waitNext(r, "Scenario 50: All Sessions DIA")
+	app.beginScenario(r, scenarioDefinition{ID: "50", Name: "All Sessions DIA", Expectation: expectAccepted()})
 	app.SendOrder(fix.OrderParams{Symbol: "DIA", Side: fix.SideBuy, Qty: "3", OrdType: fix.OrdTypeLimit, LimitPrice: "452", TradingSes: fix.TradingSessionBoth})
 }
 
 func testOptions(app *certificationClient, r *bufio.Reader) {
 	waitNext(r, "--- Group: OPTIONS ---")
-	waitNext(r, "Scenario 51: Buy META Call Option (20260522, Strike 595)")
+	app.beginScenario(r, scenarioDefinition{ID: "51", Name: "Buy META Call Option (20260522, Strike 595)", Expectation: expectRejected()})
 	app.SendOrder(fix.OrderParams{
 		Symbol:             "META",
 		SecurityType:       fix.SecurityTypeOption,
@@ -378,7 +429,7 @@ func testOptions(app *certificationClient, r *bufio.Reader) {
 		TradingSes:         fix.TradingSessionBoth,
 		OpenClose:          fix.OpenCloseOpen,
 	})
-	waitNext(r, "Scenario 52: Sell META Put Option (20260522, Strike 595)")
+	app.beginScenario(r, scenarioDefinition{ID: "52", Name: "Sell META Put Option (20260522, Strike 595)", Expectation: expectRejected()})
 	app.SendOrder(fix.OrderParams{
 		Symbol:             "META",
 		SecurityType:       fix.SecurityTypeOption,
@@ -400,7 +451,7 @@ func testOptions(app *certificationClient, r *bufio.Reader) {
 func testOptionsRQD(app *certificationClient, r *bufio.Reader) {
 	waitNext(r, "--- Group: OPTIONS RQD ---")
 
-	waitNext(r, "Scenario 53 / S-001: BTO AAPL 20260717 270 Call MKT DAY")
+	app.beginScenario(r, scenarioDefinition{ID: "53 / S-001", Name: "BTO AAPL 20260717 270 Call MKT DAY", Expectation: expectRejected()})
 	app.SendOrder(fix.OrderParams{
 		Symbol:             "AAPL",
 		SecurityType:       fix.SecurityTypeOption,
@@ -417,7 +468,7 @@ func testOptionsRQD(app *certificationClient, r *bufio.Reader) {
 		OpenClose:          fix.OpenCloseOpen,
 	})
 
-	waitNext(r, "Scenario 54 / S-002: BTO AAPL 20260717 275 Call LMT 4.20 DAY")
+	app.beginScenario(r, scenarioDefinition{ID: "54 / S-002", Name: "BTO AAPL 20260717 275 Call LMT 4.20 DAY", Expectation: expectRejected()})
 	app.SendOrder(fix.OrderParams{
 		Symbol:             "AAPL",
 		SecurityType:       fix.SecurityTypeOption,
@@ -435,7 +486,7 @@ func testOptionsRQD(app *certificationClient, r *bufio.Reader) {
 		OpenClose:          fix.OpenCloseOpen,
 	})
 
-	waitNext(r, "Scenario 55 / S-003: BTO NVDA 20260717 215 Call LMT 8.50 GTC")
+	app.beginScenario(r, scenarioDefinition{ID: "55 / S-003", Name: "BTO NVDA 20260717 215 Call LMT 8.50 GTC", Expectation: expectRejected()})
 	app.SendOrder(fix.OrderParams{
 		Symbol:             "NVDA",
 		SecurityType:       fix.SecurityTypeOption,
@@ -453,7 +504,7 @@ func testOptionsRQD(app *certificationClient, r *bufio.Reader) {
 		OpenClose:          fix.OpenCloseOpen,
 	})
 
-	waitNext(r, "Scenario 56 / S-004: BTO NVDA 20260717 215 Call STP 19 DAY")
+	app.beginScenario(r, scenarioDefinition{ID: "56 / S-004", Name: "BTO NVDA 20260717 215 Call STP 19 DAY", Expectation: expectRejected()})
 	app.SendOrder(fix.OrderParams{
 		Symbol:             "NVDA",
 		SecurityType:       fix.SecurityTypeOption,
@@ -471,7 +522,7 @@ func testOptionsRQD(app *certificationClient, r *bufio.Reader) {
 		OpenClose:          fix.OpenCloseOpen,
 	})
 
-	waitNext(r, "Scenario 57 / S-005: BTO TSLA 20260717 380 Call STPLMT 6.50/6.75 DAY")
+	app.beginScenario(r, scenarioDefinition{ID: "57 / S-005", Name: "BTO TSLA 20260717 380 Call STPLMT 6.50/6.75 DAY", Expectation: expectRejected()})
 	app.SendOrder(fix.OrderParams{
 		Symbol:             "TSLA",
 		SecurityType:       fix.SecurityTypeOption,
@@ -490,7 +541,7 @@ func testOptionsRQD(app *certificationClient, r *bufio.Reader) {
 		OpenClose:          fix.OpenCloseOpen,
 	})
 
-	waitNext(r, "Scenario 58 / S-006: BTO AAPL 20260717 270 Call MKT DAY Qty 2")
+	app.beginScenario(r, scenarioDefinition{ID: "58 / S-006", Name: "BTO AAPL 20260717 270 Call MKT DAY Qty 2", Expectation: expectRejected()})
 	app.SendOrder(fix.OrderParams{
 		Symbol:             "AAPL",
 		SecurityType:       fix.SecurityTypeOption,
@@ -507,7 +558,7 @@ func testOptionsRQD(app *certificationClient, r *bufio.Reader) {
 		OpenClose:          fix.OpenCloseOpen,
 	})
 
-	waitNext(r, "Scenario 59 / S-007: BTO NVDA 20260717 220 Call LMT 5 GTC Qty 10")
+	app.beginScenario(r, scenarioDefinition{ID: "59 / S-007", Name: "BTO NVDA 20260717 220 Call LMT 5 GTC Qty 10", Expectation: expectRejected()})
 	app.SendOrder(fix.OrderParams{
 		Symbol:             "NVDA",
 		SecurityType:       fix.SecurityTypeOption,
@@ -525,7 +576,7 @@ func testOptionsRQD(app *certificationClient, r *bufio.Reader) {
 		OpenClose:          fix.OpenCloseOpen,
 	})
 
-	waitNext(r, "Scenario 60 / S-008: BTO TSLA 20260717 380 Call LMT 0.25 DAY then cancel")
+	app.beginScenario(r, scenarioDefinition{ID: "60 / S-008", Name: "BTO TSLA 20260717 380 Call LMT 0.25 DAY then cancel", Expectation: expectCancelRejected()})
 	optionOrder := sendOrder(app, fix.OrderParams{
 		Symbol:             "TSLA",
 		SecurityType:       fix.SecurityTypeOption,
@@ -545,7 +596,7 @@ func testOptionsRQD(app *certificationClient, r *bufio.Reader) {
 	waitNext(r, "Scenario 60 / S-008: Cancel TSLA option order")
 	sendCancel(app, optionOrder)
 
-	waitNext(r, "Scenario 61 / S-009: STO NVDA 20260717 215 Put MKT DAY")
+	app.beginScenario(r, scenarioDefinition{ID: "61 / S-009", Name: "STO NVDA 20260717 215 Put MKT DAY", Expectation: expectRejected()})
 	app.SendOrder(fix.OrderParams{
 		Symbol:             "NVDA",
 		SecurityType:       fix.SecurityTypeOption,
@@ -562,7 +613,7 @@ func testOptionsRQD(app *certificationClient, r *bufio.Reader) {
 		OpenClose:          fix.OpenCloseOpen,
 	})
 
-	waitNext(r, "Scenario 62 / S-010: STO NVDA 20260717 215 Put LMT 4 DAY")
+	app.beginScenario(r, scenarioDefinition{ID: "62 / S-010", Name: "STO NVDA 20260717 215 Put LMT 4 DAY", Expectation: expectRejected()})
 	app.SendOrder(fix.OrderParams{
 		Symbol:             "NVDA",
 		SecurityType:       fix.SecurityTypeOption,
@@ -580,7 +631,7 @@ func testOptionsRQD(app *certificationClient, r *bufio.Reader) {
 		OpenClose:          fix.OpenCloseOpen,
 	})
 
-	waitNext(r, "Scenario 63 / S-011: STO TSLA 20260717 370 Put LMT 35 GTC")
+	app.beginScenario(r, scenarioDefinition{ID: "63 / S-011", Name: "STO TSLA 20260717 370 Put LMT 35 GTC", Expectation: expectRejected()})
 	app.SendOrder(fix.OrderParams{
 		Symbol:             "TSLA",
 		SecurityType:       fix.SecurityTypeOption,
@@ -598,7 +649,7 @@ func testOptionsRQD(app *certificationClient, r *bufio.Reader) {
 		OpenClose:          fix.OpenCloseOpen,
 	})
 
-	waitNext(r, "Scenario 64 / S-012: STO SPY 20260717 705 Put MKT DAY Qty 5")
+	app.beginScenario(r, scenarioDefinition{ID: "64 / S-012", Name: "STO SPY 20260717 705 Put MKT DAY Qty 5", Expectation: expectRejected()})
 	app.SendOrder(fix.OrderParams{
 		Symbol:             "SPY",
 		SecurityType:       fix.SecurityTypeOption,
@@ -615,7 +666,7 @@ func testOptionsRQD(app *certificationClient, r *bufio.Reader) {
 		OpenClose:          fix.OpenCloseOpen,
 	})
 
-	waitNext(r, "Scenario 65 / S-013: BTC NVDA 20260717 215 Put MKT DAY")
+	app.beginScenario(r, scenarioDefinition{ID: "65 / S-013", Name: "BTC NVDA 20260717 215 Put MKT DAY", Expectation: expectRejected()})
 	app.SendOrder(fix.OrderParams{
 		Symbol:             "NVDA",
 		SecurityType:       fix.SecurityTypeOption,
@@ -632,7 +683,7 @@ func testOptionsRQD(app *certificationClient, r *bufio.Reader) {
 		OpenClose:          fix.OpenCloseClose,
 	})
 
-	waitNext(r, "Scenario 66 / S-014: STC AAPL 20260717 270 Call MKT DAY")
+	app.beginScenario(r, scenarioDefinition{ID: "66 / S-014", Name: "STC AAPL 20260717 270 Call MKT DAY", Expectation: expectRejected()})
 	app.SendOrder(fix.OrderParams{
 		Symbol:             "AAPL",
 		SecurityType:       fix.SecurityTypeOption,
@@ -653,7 +704,7 @@ func testOptionsRQD(app *certificationClient, r *bufio.Reader) {
 func testOptionsComplexRQD(app *certificationClient, r *bufio.Reader) {
 	waitNext(r, "--- Group: OPTIONS COMPLEX RQD ---")
 
-	waitNext(r, "Scenario 67: NVDA Debit Call Spread - Buy 250 Call / Sell 275 Call for 3.00 debit")
+	app.beginScenario(r, scenarioDefinition{ID: "67", Name: "NVDA Debit Call Spread - Buy 250 Call / Sell 275 Call for 3.00 debit", Expectation: expectRejected()})
 	app.SendMultilegOrder(fix.MultilegOrderParams{
 		Symbol:     "NVDA",
 		Side:       fix.SideBuy,
@@ -695,7 +746,7 @@ func testOptionsComplexRQD(app *certificationClient, r *bufio.Reader) {
 		},
 	})
 
-	waitNext(r, "Scenario 68: AMZN Credit Put Spread - Sell 250 Put / Buy 240 Put for 4.00 credit")
+	app.beginScenario(r, scenarioDefinition{ID: "68", Name: "AMZN Credit Put Spread - Sell 250 Put / Buy 240 Put for 4.00 credit", Expectation: expectRejected()})
 	app.SendMultilegOrder(fix.MultilegOrderParams{
 		Symbol:  "AMZN",
 		Side:    fix.SideSell,
@@ -743,7 +794,7 @@ func testOptionsComplexRQD(app *certificationClient, r *bufio.Reader) {
 	// META 260717C00670000 is the July 17, 2026 $670 call, and
 	// META 260717C00690000 is the July 17, 2026 $690 call. Selling the lower
 	// strike and buying the higher strike creates a call credit spread.
-	waitNext(r, "Scenario 69: META Credit Call Spread - Sell 10 670 Calls / Buy 10 690 Calls for 7.50 credit")
+	app.beginScenario(r, scenarioDefinition{ID: "69", Name: "META Credit Call Spread - Sell 10 670 Calls / Buy 10 690 Calls for 7.50 credit", Expectation: expectRejected()})
 	app.SendMultilegOrder(fix.MultilegOrderParams{
 		Symbol:  "META",
 		Side:    fix.SideSell,
@@ -787,7 +838,7 @@ func testOptionsComplexRQD(app *certificationClient, r *bufio.Reader) {
 		},
 	})
 
-	waitNext(r, "Scenario 70: XLY Covered Call - Buy 100 XLY / Sell 1 117 Call MKT")
+	app.beginScenario(r, scenarioDefinition{ID: "70", Name: "XLY Covered Call - Buy 100 XLY / Sell 1 117 Call MKT", Expectation: expectRejected()})
 	app.SendMultilegOrder(fix.MultilegOrderParams{
 		Symbol:     "XLY",
 		Side:       fix.SideBuy,
@@ -823,7 +874,7 @@ func testOptionsComplexRQD(app *certificationClient, r *bufio.Reader) {
 		},
 	})
 
-	waitNext(r, "Scenario 71: XLY Covered Call Roll - Buy close Jul 117 Call / Sell open Sep 117 Call for 4.50 debit")
+	app.beginScenario(r, scenarioDefinition{ID: "71", Name: "XLY Covered Call Roll - Buy close Jul 117 Call / Sell open Sep 117 Call for 4.50 debit", Expectation: expectRejected()})
 	app.SendMultilegOrder(fix.MultilegOrderParams{
 		Symbol:     "XLY",
 		Side:       fix.SideBuy,
@@ -865,7 +916,7 @@ func testOptionsComplexRQD(app *certificationClient, r *bufio.Reader) {
 		},
 	})
 
-	waitNext(r, "Scenario 72: EWJ Married Put - Buy 100 EWJ / Buy 1 92 Put for 94.50 debit")
+	app.beginScenario(r, scenarioDefinition{ID: "72", Name: "EWJ Married Put - Buy 100 EWJ / Buy 1 92 Put for 94.50 debit", Expectation: expectRejected()})
 	app.SendMultilegOrder(fix.MultilegOrderParams{
 		Symbol:     "EWJ",
 		Side:       fix.SideBuy,
@@ -903,7 +954,7 @@ func testOptionsComplexRQD(app *certificationClient, r *bufio.Reader) {
 		},
 	})
 
-	waitNext(r, "Scenario 73: MSFT Debit Call Spread - Buy 425 Call / Sell 430 Call for 1.00 debit")
+	app.beginScenario(r, scenarioDefinition{ID: "73", Name: "MSFT Debit Call Spread - Buy 425 Call / Sell 430 Call for 1.00 debit", Expectation: expectRejected()})
 	app.SendMultilegOrder(fix.MultilegOrderParams{
 		Symbol:     "MSFT",
 		Side:       fix.SideBuy,
@@ -948,49 +999,49 @@ func testOptionsComplexRQD(app *certificationClient, r *bufio.Reader) {
 
 func testMisc(app *certificationClient, r *bufio.Reader) {
 	waitNext(r, "--- Group: MISC SCENARIOS ---")
-	waitNext(r, "Scenario 27: Partial Fill & Cancel - Buy 1600 LCID MKT")
+	app.beginScenario(r, scenarioDefinition{ID: "27", Name: "Partial Fill & Cancel - Buy 1600 LCID MKT", Expectation: expectCanceled(true)})
 	order := sendOrder(app, fix.OrderParams{Symbol: "LCID", Side: fix.SideBuy, Qty: "1600", OrdType: fix.OrdTypeMarket})
 	waitNext(r, "Confirm Cancel Partial")
 	sendCancel(app, order)
 
-	waitNext(r, "Scenario 28: Full Fill")
+	app.beginScenario(r, scenarioDefinition{ID: "28", Name: "Full Fill", Expectation: expectFilled()})
 	app.SendOrder(fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeMarket})
 
-	waitNext(r, "Scenario 29: Cancel an Acknowledged Order")
+	app.beginScenario(r, scenarioDefinition{ID: "29", Name: "Cancel an Acknowledged Order", Expectation: expectCancelRejected()})
 	order = sendOrder(app, fix.OrderParams{Symbol: "BRK.B", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeStop, StopPrice: "500"})
 	waitNext(r, "Confirm Cancel Ack'd")
 	sendCancel(app, order)
 
-	waitNext(r, "Scenario 30: Increase Quantity and Price")
+	app.beginScenario(r, scenarioDefinition{ID: "30", Name: "Increase Quantity and Price", Expectation: expectCancelRejected()})
 	order = sendOrder(app, fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "2", OrdType: fix.OrdTypeLimit, LimitPrice: "450"})
 	waitNext(r, "Confirm Replace (Increase)")
 	sendReplace(app, fix.ReplaceOrderParams{Order: order, Qty: "3", OrdType: fix.OrdTypeLimit, LimitPrice: "450"})
 
-	waitNext(r, "Scenario 31: Reject an order")
+	app.beginScenario(r, scenarioDefinition{ID: "31", Name: "Reject an order", Expectation: expectRejected()})
 	app.SendOrder(fix.OrderParams{Symbol: "LCID", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeLimit, LimitPrice: "2500"})
 
-	waitNext(r, "Scenario 32: Reject Cxl/Replace Request")
+	app.beginScenario(r, scenarioDefinition{ID: "32", Name: "Reject Cxl/Replace Request", Expectation: expectReplaced()})
 	order = sendOrder(app, fix.OrderParams{Symbol: "LCID", Side: fix.SideBuy, Qty: "3", OrdType: fix.OrdTypeLimit, LimitPrice: "5"})
 	waitNext(r, "Confirm Replace (Expect Reject)")
 	sendReplace(app, fix.ReplaceOrderParams{Order: order, Qty: "3", OrdType: fix.OrdTypeLimit, LimitPrice: "5"})
 
-	waitNext(r, "Scenario 33: Market to Limit")
+	app.beginScenario(r, scenarioDefinition{ID: "33", Name: "Market to Limit", Expectation: expectReplaced()})
 	order = sendOrder(app, fix.OrderParams{Symbol: "LCID", Side: fix.SideBuy, Qty: "2600", OrdType: fix.OrdTypeMarket})
 	waitNext(r, "Confirm Replace (Mkt to Lmt)")
 	sendReplace(app, fix.ReplaceOrderParams{Order: order, Qty: "2600", OrdType: fix.OrdTypeLimit, LimitPrice: "3.00"})
 
-	waitNext(r, "Scenario 34: Limit to Market")
+	app.beginScenario(r, scenarioDefinition{ID: "34", Name: "Limit to Market", Expectation: expectReplacedAndFilled()})
 	order = sendOrder(app, fix.OrderParams{Symbol: "LCID", Side: fix.SideBuy, Qty: "5", OrdType: fix.OrdTypeLimit, LimitPrice: "5.02"})
 	waitNext(r, "Confirm Replace (Lmt to Mkt)")
 	sendReplace(app, fix.ReplaceOrderParams{Order: order, Qty: "5", OrdType: fix.OrdTypeMarket})
 
-	waitNext(r, "Scenario 35: Done For Day")
+	app.beginScenario(r, scenarioDefinition{ID: "35", Name: "Done For Day", Expectation: expectAccepted()})
 	app.SendOrder(fix.OrderParams{Symbol: "GRO", Side: fix.SideBuy, Qty: "2600", OrdType: fix.OrdTypeLimit, LimitPrice: "3.00"})
 
-	waitNext(r, "Scenario 36: Unsolicited Cancel")
+	app.beginScenario(r, scenarioDefinition{ID: "36", Name: "Unsolicited Cancel", Expectation: expectAccepted()})
 	app.SendOrder(fix.OrderParams{Symbol: "GRO", Side: fix.SideBuy, Qty: "2700", OrdType: fix.OrdTypeLimit, LimitPrice: "2.99"})
 
-	waitNext(r, "Scenario 37: ExecTransType New (Tag 20=0)")
+	app.beginScenario(r, scenarioDefinition{ID: "37", Name: "ExecTransType New (Tag 20=0)", Expectation: expectFilled()})
 	app.SendOrder(fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeMarket})
 }
 

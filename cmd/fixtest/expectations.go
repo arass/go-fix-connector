@@ -74,6 +74,18 @@ func expectAccepted() scenarioExpectation {
 	}
 }
 
+// expectPartialFill is used where the certification assertion specifically
+// requires evidence of fractional or partial execution but not a final fill
+// within the scenario window.
+func expectPartialFill() scenarioExpectation {
+	return scenarioExpectation{
+		Allowed:  []certificationEventKind{eventAccepted, eventPartialFill, eventFilled},
+		Required: []certificationEventKind{eventPartialFill},
+		Terminal: []certificationEventKind{eventPartialFill},
+		Timeout:  defaultScenarioTimeout,
+	}
+}
+
 // expectRejected accepts the rejection category without tying the test to one
 // exact server error code or text. Exact reason matching should be added only
 // for a certification case that explicitly requires it.
@@ -108,6 +120,15 @@ func expectReplaced() scenarioExpectation {
 		Allowed:  []certificationEventKind{eventAccepted, eventReplaced, eventPartialFill, eventFilled},
 		Required: []certificationEventKind{eventReplaced},
 		Terminal: []certificationEventKind{eventReplaced, eventFilled},
+		Timeout:  defaultScenarioTimeout,
+	}
+}
+
+func expectReplacedAndFilled() scenarioExpectation {
+	return scenarioExpectation{
+		Allowed:  []certificationEventKind{eventAccepted, eventReplaced, eventPartialFill, eventFilled},
+		Required: []certificationEventKind{eventReplaced, eventFilled},
+		Terminal: []certificationEventKind{eventFilled},
 		Timeout:  defaultScenarioTimeout,
 	}
 }

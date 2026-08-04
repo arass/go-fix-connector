@@ -17,13 +17,34 @@ import (
 // newCertificationHandlers returns every inbound handler needed by the
 // certification runner. The fix client invokes them on its ordered event
 // dispatcher, which keeps terminal logging away from QuickFIX's receive path.
-func newCertificationHandlers() fix.Handlers {
+func newCertificationHandlers(collector *certificationCollector) fix.Handlers {
 	return fix.Handlers{
-		OnExecutionReport:   logCertificationExecutionReport,
-		OnOrderCancelReject: logCertificationCancelReject,
-		OnSessionReject:     logCertificationSessionReject,
-		OnUnhandledMessage:  logCertificationUnhandledMessage,
-		OnError:             logCertificationEventError,
+		OnExecutionReport: func(report fix.ExecutionReport) {
+			logCertificationExecutionReport(report)
+			collector.record(certificationEvent{
+				ReceivedAt:  report.ReceivedAt,
+				Kind:        classifyExecutionReport(report),
+				ClOrdID:     report.ClOrdID,
+				OrigClOrdID: report.OrigClOrdID,
+				OrderID:     report.OrderID,
+				ExecID:      report.ExecID,
+				Text:        report.Text,
+			})
+		},
+		OnOrderCancelReject: func(reject fix.OrderCancelReject) {
+			logCertificationCancelReject(reject)
+			collector.record(certificationEvent{
+				ReceivedAt:  reject.ReceivedAt,
+				Kind:        eventCancelRejected,
+				ClOrdID:     reject.ClOrdID,
+				OrigClOrdID: reject.OrigClOrdID,
+				OrderID:     reject.OrderID,
+				Text:        reject.Text,
+			})
+		},
+		OnSessionReject:    logCertificationSessionReject,
+		OnUnhandledMessage: logCertificationUnhandledMessage,
+		OnError:            logCertificationEventError,
 	}
 }
 
