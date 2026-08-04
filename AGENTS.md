@@ -37,6 +37,9 @@
 - Include all required supporting files such as config files, sample env files, or README notes
 - Include build and run instructions
 - Keep prose outside the code brief
+- Do not reproduce or narrate a change-by-change diff in chat unless explicitly requested
+- For completed edits, give only a concise outcome, important caveats, and verification status
+- Use the workspace and Git history/diff as the record needed to inspect or undo changes
 
 ## Architecture Preferences
 - Simple beats complex
