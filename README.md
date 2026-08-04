@@ -1,16 +1,42 @@
-# Go FIX Client (Trading & Certification Tool)
+# Go FIX API, Client, and Certification Tool
 
-This application is a FIX Protocol client built with Go and `quickfixgo`. It serves two purposes:
-1.  **Main App**: A simple trading interface for sending manual/automated orders.
-2.  **Certification Tool**: A test runner (`fixtest`) designed to execute 50+ certification scenarios required for exchange sign-off.
+This project is a reusable Go API for applications that need to communicate
+with a FIX server without building FIX messages or integrating directly with
+`quickfixgo`. Applications work with ordinary Go request structures, methods,
+and typed asynchronous events; the library handles the supported FIX 4.4
+messages and session integration underneath.
 
-## Some Features
-*   **Sign-off Test Runner**: Automated and interactive execution of 50+ test cases.
-*   **Order Complexity**: Support for Market, Limit, Stop, Stop Limit, MOC, and LOC orders.
-*   **Fractional & Notional**: Support for fractional share quantities (Tag 57=FRAC) and dollar-based notional orders (Tag 152).
-*   **Advanced Symbology**: Automatic suffix handling (e.g., `BRK.B` splits to Tag 55=BRK, Tag 65=B).
-*   **Compliance**: All orders are automatically marked as **Agency** (Tag 47=A).
-*   **Interactive Mode**: Step-by-step test execution for manual verification.
+The repository can be used in three ways:
+
+1. **Go library**: Import the public `fix` package into another project to send
+   supported orders, status requests, replacements, and cancels and to receive
+   server events.
+2. **FIX client**: Run the standard command to connect to a configured FIX
+   session. It logs on passively and never sends a demonstration order.
+3. **Certification tool**: Run `fixtest` to execute the included 50+
+   counterparty certification scenarios.
+
+The public API is intentionally small. Consumers import only `fix`; the FIX
+engine callbacks, tag construction, and other implementation details remain
+private under `internal/fix`.
+
+## Features
+
+* **Application-friendly API**: Use Go structs and methods instead of assembling
+  FIX packets or working with numeric tags.
+* **Typed server events**: Receive logon, logout, execution report, cancel
+  reject, session reject, unhandled-message, and error events.
+* **Real-time-safe correlation**: Every request has a caller-supplied `ClOrdID`;
+  responses can be correlated even when they arrive out of order.
+* **Supported order operations**: New single-leg and multileg orders, order
+  status requests, cancel requests, and cancel/replace requests.
+* **Order choices**: Market, Limit, Stop, Stop Limit, MOC, LOC, fractional,
+  notional, extended-hours, and the other combinations exercised by the
+  certification suite.
+* **Advanced symbology**: Automatic suffix handling (for example, `BRK.B`
+  becomes Tag 55 `BRK` and Tag 65 `B`).
+* **Certification runner**: Automated and interactive execution of 50+ test
+  cases.
 
 ## Project Structure
 
@@ -25,21 +51,36 @@ This application is a FIX Protocol client built with Go and `quickfixgo`. It ser
 *   **`config.cfg`**: The FIX session configuration.
 *   **`go.mod` / `go.sum`**: Dependency management.
 
-## Prerequisites
+## Add the API to a Go Project
+
+```bash
+go get github.com/arass/fix-protocol-go-example
+```
+
+Application code should import:
+
+```go
+import "github.com/arass/fix-protocol-go-example/fix"
+```
+
+Do not import `internal/fix`. It is deliberately private and may change without
+being part of the supported API.
+
+## Repository Prerequisites
 
 You need **Go** installed on your computer.
 
 1.  Open your terminal/command prompt.
 2.  Type `go version` to check if it's installed.
 
-### Download Dependencies (Use the script!)
+### Download Dependencies
 
-Since you are seeing "missing go.sum entry" errors, you **MUST** run the provided script to fix it.
+When working in this repository, download the dependencies with either option:
 
 1.  Double-click `fix_dependencies.bat` (if on Windows).
 2.  Or run `go mod tidy` in your terminal.
 
-This will download the `quickfixgo` library and fix the `go.sum` file.
+This downloads `quickfixgo` and the other dependencies recorded in `go.mod`.
 
 ## Configuration (`config.cfg`)
 
@@ -51,13 +92,14 @@ If you need to change the server details, edit `config.cfg`.
 *   **TargetCompID**: The server's ID.
 
 
-## How to Run
+## Use the API from Another Go Project
 
-### Use from another Go project
+The following is a complete lifecycle example: load QuickFIX session settings,
+create and start the client, wait for logon, send a request, consume typed
+responses, and shut down cleanly.
 
-The public API deliberately exposes only the supported operations. Request
-structures are direct aliases of the structures used by the private message
-builder, so requests are not copied into duplicate internal DTOs.
+Request structures pass directly to the private message builder, so the API
+does not copy requests into duplicate internal objects.
 
 ```go
 cfg, err := os.Open("config.cfg")
@@ -96,6 +138,7 @@ if err := client.WaitForLogon(ctx); err != nil {
 }
 
 order, err := client.SendOrder(fix.OrderParams{
+	ClOrdID: "YOUR-DURABLE-REQUEST-ID",
 	Account: "CUSTOMER-ACCOUNT-123",
 	Symbol:  "AAPL",
 	Side:    fix.SideBuy,
@@ -110,10 +153,18 @@ log.Printf("submitted order %s", order.ClOrdID)
 
 // Follow-up calls identify their target explicitly. They never operate on a
 // hidden "last order" or substitute a hardcoded symbol and side.
-if _, err := client.SendCancelOrder(fix.CancelOrderParams{Order: order}); err != nil {
+if _, err := client.SendCancelOrder(fix.CancelOrderParams{
+	ClOrdID: "YOUR-CANCEL-REQUEST-ID",
+	Order:   order,
+}); err != nil {
 	log.Fatal(err)
 }
 ```
+
+The caller owns every `ClOrdID` (FIX Tag 11). Production applications should
+normally derive it from or store it with their durable order/request record.
+The library requires the identifier but does not impose a company-specific
+format or retain an order registry.
 
 When shutting down, call `Stop` first and then drain final callbacks with a
 deadline if the application must observe every queued event:
@@ -148,6 +199,19 @@ automatically.
 Event handlers run on one ordered dispatcher rather than quickfixgo's receive
 callback. A slow handler therefore does not stop network message processing,
 although handlers should still return promptly to prevent an event backlog.
+
+The API returns after a request is handed to the FIX session; that does not mean
+the server accepted the order. Treat the later execution report, cancel reject,
+or session reject event as the server result. Responses may arrive out of
+order, so correlate them by `ClOrdID`, `OrigClOrdID`, and `OrderID`, never by a
+"last order" variable.
+
+The API requires an account on order requests but deliberately leaves account
+selection to the caller. This allows each production request to use a different
+customer account. The library also leaves business-rule validation to the FIX
+server so it can be used with counterparties whose rules differ.
+
+## Run the Included Programs
 
 ### Certification Test Runner
 To run the full suite of 50 scenarios:

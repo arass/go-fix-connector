@@ -18,6 +18,7 @@ func TestNewApplication(t *testing.T) {
 func TestSendOrderRequiresAccount(t *testing.T) {
 	app := NewApplication()
 	ref, err := app.SendOrder(OrderParams{
+		ClOrdID: "ORD-1",
 		Symbol:  "AAPL",
 		Side:    SideBuy,
 		Qty:     "1",
@@ -34,6 +35,7 @@ func TestSendOrderRequiresAccount(t *testing.T) {
 func TestSendMultilegOrderRequiresAccount(t *testing.T) {
 	app := NewApplication()
 	id, err := app.SendMultilegOrder(MultilegOrderParams{
+		ClOrdID: "MLG-1",
 		Symbol:  "AAPL",
 		Side:    SideBuy,
 		Qty:     "1",
@@ -45,6 +47,23 @@ func TestSendMultilegOrderRequiresAccount(t *testing.T) {
 	}
 	if id != "" {
 		t.Fatalf("SendMultilegOrder returned an ID for an invalid request: %q", id)
+	}
+}
+
+func TestOutboundRequestsRequireCallerSuppliedClientIDs(t *testing.T) {
+	app := NewApplication()
+
+	if _, err := app.SendOrder(OrderParams{Account: "ACC"}); err == nil {
+		t.Fatal("SendOrder accepted a missing ClOrdID")
+	}
+	if _, err := app.SendMultilegOrder(MultilegOrderParams{Account: "ACC"}); err == nil {
+		t.Fatal("SendMultilegOrder accepted a missing ClOrdID")
+	}
+	if _, err := app.SendReplaceOrder(ReplaceOrderParams{}); err == nil {
+		t.Fatal("SendReplaceOrder accepted a missing request ClOrdID")
+	}
+	if _, err := app.SendCancelOrder(CancelOrderParams{}); err == nil {
+		t.Fatal("SendCancelOrder accepted a missing request ClOrdID")
 	}
 }
 

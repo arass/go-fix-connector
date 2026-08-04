@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/arass/fix-protocol-go-example/fix"
@@ -70,7 +71,11 @@ func main() {
 		account = defaultCertificationAccount
 		log.Printf("TestRunner: ACCOUNT_NUMBER is not set; using certification account %q", account)
 	}
-	app := &certificationClient{Client: client, account: account}
+	app := &certificationClient{
+		Client:   client,
+		account:  account,
+		idPrefix: fmt.Sprintf("%d", time.Now().UTC().UnixNano()),
+	}
 
 	// 4. Wait for Logon before starting tests
 	log.Println("TestRunner: Waiting for FIX Logon...")
@@ -125,17 +130,44 @@ func waitNext(reader *bufio.Reader, scenarioName string) {
 // set OrderParams.Account independently for every order.
 type certificationClient struct {
 	*fix.Client
-	account string
+	account   string
+	idPrefix  string
+	idCounter atomic.Uint64
 }
 
 func (c *certificationClient) SendOrder(params fix.OrderParams) (fix.OrderRef, error) {
+	if params.ClOrdID == "" {
+		params.ClOrdID = c.nextClientOrderID("ORD")
+	}
 	params.Account = c.account
 	return c.Client.SendOrder(params)
 }
 
 func (c *certificationClient) SendMultilegOrder(params fix.MultilegOrderParams) (string, error) {
+	if params.ClOrdID == "" {
+		params.ClOrdID = c.nextClientOrderID("MLG")
+	}
 	params.Account = c.account
 	return c.Client.SendMultilegOrder(params)
+}
+
+func (c *certificationClient) SendCancelOrder(params fix.CancelOrderParams) (string, error) {
+	if params.ClOrdID == "" {
+		params.ClOrdID = c.nextClientOrderID("CAN")
+	}
+	return c.Client.SendCancelOrder(params)
+}
+
+func (c *certificationClient) SendReplaceOrder(params fix.ReplaceOrderParams) (string, error) {
+	if params.ClOrdID == "" {
+		params.ClOrdID = c.nextClientOrderID("REPL")
+	}
+	return c.Client.SendReplaceOrder(params)
+}
+
+func (c *certificationClient) nextClientOrderID(kind string) string {
+	sequence := c.idCounter.Add(1)
+	return fmt.Sprintf("%s-%s-%d", kind, c.idPrefix, sequence)
 }
 
 // sendOrder sends an order whose reference is needed by a later certification

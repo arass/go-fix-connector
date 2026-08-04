@@ -222,6 +222,9 @@ func (a *Application) FromApp(msg *quickfix.Message, sessionID quickfix.SessionI
 
 // OrderParams is a helper struct to avoid long parameter lists in SendOrder
 type OrderParams struct {
+	// ClOrdID is FIX Tag 11 and must be supplied by the caller. Production
+	// applications can tie it directly to their durable order/request record.
+	ClOrdID string
 	// Account is FIX Tag 1. It is required on every request because production
 	// callers may route different orders through different accounts.
 	Account string
@@ -267,6 +270,7 @@ type OrderStatusRequestParams struct {
 // ReplaceOrderParams describes a cancel/replace request. Qty is used for
 // share/contract and fractional orders; Notional is used for dollar orders.
 type ReplaceOrderParams struct {
+	ClOrdID    string // New Tag 11 for this replacement request
 	Order      OrderRef
 	Qty        string
 	Notional   string
@@ -278,7 +282,8 @@ type ReplaceOrderParams struct {
 // CancelOrderParams describes a cancellation of one explicitly identified
 // order.
 type CancelOrderParams struct {
-	Order OrderRef
+	ClOrdID string // New Tag 11 for this cancellation request
+	Order   OrderRef
 }
 
 // MultilegOrderParams describes one multi-leg order, such as a vertical spread
@@ -286,6 +291,7 @@ type CancelOrderParams struct {
 // OrderParams, but it has a slice of legs because one FIX message carries
 // several related instruments.
 type MultilegOrderParams struct {
+	ClOrdID      string // FIX Tag 11; supplied by the caller
 	Account      string // FIX Tag 1; required for every multi-leg request
 	Symbol       string // Top-level strategy symbol, usually the shared underlying symbol
 	SecurityType string // Top-level security type; defaults to MLEG for multi-leg orders
@@ -320,6 +326,9 @@ type MultilegLegParams struct {
 
 // SendOrder constructs and sends a "New Order Single" message to the server.
 func (a *Application) SendOrder(p OrderParams) (OrderRef, error) {
+	if p.ClOrdID == "" {
+		return OrderRef{}, fmt.Errorf("order client ID is required")
+	}
 	if p.Account == "" {
 		return OrderRef{}, fmt.Errorf("order account is required")
 	}
@@ -341,8 +350,7 @@ func (a *Application) SendOrder(p OrderParams) (OrderRef, error) {
 		msg.Body.SetField(TagRule80A, quickfix.FIXString(Rule80AAgency))
 	}
 
-	clOrdID := fmt.Sprintf("ORD-%d", time.Now().UnixNano())
-	msg.Body.SetField(TagClOrdID, quickfix.FIXString(clOrdID))
+	msg.Body.SetField(TagClOrdID, quickfix.FIXString(p.ClOrdID))
 
 	// Symbology handling for suffixes, e.g. BRK.B
 	symbol, symbolSfx, hasSfx := strings.Cut(p.Symbol, ".")
@@ -429,19 +437,22 @@ func (a *Application) SendOrder(p OrderParams) (OrderRef, error) {
 	}
 
 	// 4. Send the message to the session
-	log.Printf("Action: Sending New Order Single (ID: %s, Symbol: %s, Side: %s, Type: %s)...", clOrdID, p.Symbol, p.Side, p.OrdType)
+	log.Printf("Action: Sending New Order Single (ID: %s, Symbol: %s, Side: %s, Type: %s)...", p.ClOrdID, p.Symbol, p.Side, p.OrdType)
 	err := quickfix.SendToTarget(msg, a.currentSessionID())
 	if err != nil {
 		log.Printf("Error: Failed to send order: %s", err)
 		return OrderRef{}, err
 	}
-	return OrderRef{ClOrdID: clOrdID, Account: p.Account, Order: p}, nil
+	return OrderRef{ClOrdID: p.ClOrdID, Account: p.Account, Order: p}, nil
 }
 
 // SendMultilegOrder constructs and sends a FIX 4.4 NewOrderMultileg message.
 // This is used for strategies where the OMS should treat multiple legs as one
 // tied package, such as vertical spreads, covered calls, rolls, and married puts.
 func (a *Application) SendMultilegOrder(p MultilegOrderParams) (string, error) {
+	if p.ClOrdID == "" {
+		return "", fmt.Errorf("multi-leg order client ID is required")
+	}
 	if p.Account == "" {
 		return "", fmt.Errorf("multi-leg order account is required")
 	}
@@ -457,8 +468,7 @@ func (a *Application) SendMultilegOrder(p MultilegOrderParams) (string, error) {
 	// 2. Add top-level fields that describe the whole package.
 	msg.Body.SetField(TagAccount, quickfix.FIXString(p.Account))
 
-	clOrdID := fmt.Sprintf("MLG-%d", time.Now().UnixNano())
-	msg.Body.SetField(TagClOrdID, quickfix.FIXString(clOrdID))
+	msg.Body.SetField(TagClOrdID, quickfix.FIXString(p.ClOrdID))
 
 	msg.Body.SetField(TagSymbol, quickfix.FIXString(p.Symbol))
 	if p.SecurityType != "" {
@@ -547,13 +557,13 @@ func (a *Application) SendMultilegOrder(p MultilegOrderParams) (string, error) {
 	}
 	msg.Body.SetGroup(legs)
 
-	log.Printf("Action: Sending New Order Multileg (ID: %s, Symbol: %s, Legs: %d, Type: %s)...", clOrdID, p.Symbol, len(p.Legs), p.OrdType)
+	log.Printf("Action: Sending New Order Multileg (ID: %s, Symbol: %s, Legs: %d, Type: %s)...", p.ClOrdID, p.Symbol, len(p.Legs), p.OrdType)
 	err := quickfix.SendToTarget(msg, a.currentSessionID())
 	if err != nil {
 		log.Printf("Error: Failed to send multi-leg order: %s", err)
 		return "", err
 	}
-	return clOrdID, nil
+	return p.ClOrdID, nil
 }
 
 // SendOrderStatusRequest constructs and sends an Order Status Request for the
@@ -582,6 +592,9 @@ func (a *Application) SendOrderStatusRequest(p OrderStatusRequestParams) error {
 // request's ClOrdID for response correlation. The requested changes must not be
 // treated as accepted order state until the FIX server confirms them.
 func (a *Application) SendReplaceOrder(p ReplaceOrderParams) (string, error) {
+	if p.ClOrdID == "" {
+		return "", fmt.Errorf("replace request client ID is required")
+	}
 	if err := validateOrderRef(p.Order); err != nil {
 		return "", err
 	}
@@ -595,11 +608,10 @@ func (a *Application) SendReplaceOrder(p ReplaceOrderParams) (string, error) {
 		return "", fmt.Errorf("replace quantity and notional cannot both be set")
 	}
 
-	replaceClOrdID := fmt.Sprintf("REPL-%d", time.Now().UnixNano())
 	msg := quickfix.NewMessage()
 	msg.Header.SetField(TagMsgType, quickfix.FIXString(MsgTypeOrderReplaceRequest))
 	msg.Body.SetField(TagOrigClOrdID, quickfix.FIXString(p.Order.ClOrdID))
-	msg.Body.SetField(TagClOrdID, quickfix.FIXString(replaceClOrdID))
+	msg.Body.SetField(TagClOrdID, quickfix.FIXString(p.ClOrdID))
 	msg.Body.SetField(TagAccount, quickfix.FIXString(p.Order.Account))
 	if p.Order.Order.SecurityType != SecurityTypeOption {
 		msg.Body.SetField(TagRule80A, quickfix.FIXString(Rule80AAgency))
@@ -645,35 +657,37 @@ func (a *Application) SendReplaceOrder(p ReplaceOrderParams) (string, error) {
 		}
 	}
 
-	log.Printf("Action: Sending Order Replace Request (Target ID: %s, New ID: %s)...", p.Order.ClOrdID, replaceClOrdID)
+	log.Printf("Action: Sending Order Replace Request (Target ID: %s, New ID: %s)...", p.Order.ClOrdID, p.ClOrdID)
 	if err := quickfix.SendToTarget(msg, a.currentSessionID()); err != nil {
 		return "", fmt.Errorf("send replace order: %w", err)
 	}
-	return replaceClOrdID, nil
+	return p.ClOrdID, nil
 }
 
 // SendCancelOrder constructs and sends an Order Cancel Request for the explicit
 // order supplied by the caller.
 func (a *Application) SendCancelOrder(p CancelOrderParams) (string, error) {
+	if p.ClOrdID == "" {
+		return "", fmt.Errorf("cancel request client ID is required")
+	}
 	if err := validateOrderRef(p.Order); err != nil {
 		return "", err
 	}
 
-	cancelClOrdID := fmt.Sprintf("CAN-%d", time.Now().UnixNano())
 	msg := quickfix.NewMessage()
 	msg.Header.SetField(TagMsgType, quickfix.FIXString(MsgTypeOrderCancelRequest))
 	msg.Body.SetField(TagOrigClOrdID, quickfix.FIXString(p.Order.ClOrdID))
-	msg.Body.SetField(TagClOrdID, quickfix.FIXString(cancelClOrdID))
+	msg.Body.SetField(TagClOrdID, quickfix.FIXString(p.ClOrdID))
 	msg.Body.SetField(TagAccount, quickfix.FIXString(p.Order.Account))
 	setOrderInstrument(msg, p.Order.Order)
 	msg.Body.SetField(TagSide, quickfix.FIXString(p.Order.Order.Side))
 	msg.Body.SetField(TagTransactTime, quickfix.FIXString(fixTimestamp(time.Now())))
 
-	log.Printf("Action: Sending Order Cancel Request (Target ID: %s, Cancel ID: %s)...", p.Order.ClOrdID, cancelClOrdID)
+	log.Printf("Action: Sending Order Cancel Request (Target ID: %s, Cancel ID: %s)...", p.Order.ClOrdID, p.ClOrdID)
 	if err := quickfix.SendToTarget(msg, a.currentSessionID()); err != nil {
 		return "", fmt.Errorf("send cancel order: %w", err)
 	}
-	return cancelClOrdID, nil
+	return p.ClOrdID, nil
 }
 
 func validateOrderRef(ref OrderRef) error {

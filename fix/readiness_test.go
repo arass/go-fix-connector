@@ -14,6 +14,7 @@ func TestSendOrderBeforeLogonFails(t *testing.T) {
 	}
 
 	ref, err := client.SendOrder(OrderParams{
+		ClOrdID: "ORD-1",
 		Account: "ACCOUNT-1",
 		Symbol:  "AAPL",
 		Side:    SideBuy,

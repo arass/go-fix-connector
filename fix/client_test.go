@@ -57,6 +57,7 @@ SocketConnectPort=5002
 
 func TestPublicOrderTypesAreDirectlyUsable(t *testing.T) {
 	params := fix.OrderParams{
+		ClOrdID: "ORD-1",
 		Account: "ACCOUNT-1",
 		Symbol:  "AAPL",
 		Side:    fix.SideBuy,
