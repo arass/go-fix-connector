@@ -86,14 +86,23 @@ if err := client.WaitForLogon(ctx); err != nil {
 	log.Fatal(err)
 }
 
-clientOrderID := client.SendOrder(fix.OrderParams{
+order, err := client.SendOrder(fix.OrderParams{
 	Symbol:  "AAPL",
 	Side:    fix.SideBuy,
 	Qty:     "1",
 	OrdType: fix.OrdTypeMarket,
 	TIF:     fix.TimeInForceDay,
 })
-log.Printf("submitted order %s", clientOrderID)
+if err != nil {
+	log.Fatal(err)
+}
+log.Printf("submitted order %s", order.ClOrdID)
+
+// Follow-up calls identify their target explicitly. They never operate on a
+// hidden "last order" or substitute a hardcoded symbol and side.
+if _, err := client.SendCancelOrder(fix.CancelOrderParams{Order: order}); err != nil {
+	log.Fatal(err)
+}
 ```
 
 Imports for the example:

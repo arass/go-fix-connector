@@ -153,30 +153,29 @@ func (c *Client) Stop() {
 	}
 }
 
-// SendOrder submits one of the supported single-leg orders. It currently
-// retains the original implementation's return contract for compatibility.
-func (c *Client) SendOrder(params OrderParams) string {
+// SendOrder submits one supported single-leg order and returns the reference
+// required by status, replace, and cancel requests.
+func (c *Client) SendOrder(params OrderParams) (OrderRef, error) {
 	return c.application.SendOrder(params)
 }
 
 // SendMultilegOrder submits one supported multi-leg order.
-func (c *Client) SendMultilegOrder(params MultilegOrderParams) string {
+func (c *Client) SendMultilegOrder(params MultilegOrderParams) (string, error) {
 	return c.application.SendMultilegOrder(params)
 }
 
-// SendOrderStatusRequest requests status for the last order sent by this
-// client. Replacing this legacy last-order behavior with explicit OrderRef
-// arguments remains required before the API conversion is complete.
-func (c *Client) SendOrderStatusRequest() {
-	c.application.SendOrderStatusRequest()
+// SendOrderStatusRequest requests status for an explicitly identified order.
+func (c *Client) SendOrderStatusRequest(params OrderStatusRequestParams) error {
+	return c.application.SendOrderStatusRequest(params)
 }
 
-// SendReplaceOrder replaces the last order sent by this client.
-func (c *Client) SendReplaceOrder(qty string, ordType string, price string) {
-	c.application.SendReplaceOrder(qty, ordType, price)
+// SendReplaceOrder replaces an explicitly identified order and returns the new
+// reference to use for any later follow-up request.
+func (c *Client) SendReplaceOrder(params ReplaceOrderParams) (OrderRef, error) {
+	return c.application.SendReplaceOrder(params)
 }
 
-// SendCancelOrder cancels the last order sent by this client.
-func (c *Client) SendCancelOrder() {
-	c.application.SendCancelOrder()
+// SendCancelOrder cancels an explicitly identified order.
+func (c *Client) SendCancelOrder(params CancelOrderParams) (string, error) {
+	return c.application.SendCancelOrder(params)
 }

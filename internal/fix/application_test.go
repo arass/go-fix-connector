@@ -30,9 +30,6 @@ func TestApplicationLogonIsPassive(t *testing.T) {
 		t.Fatalf("WaitForLogon returned an error after OnLogon: %v", err)
 	}
 
-	if got := app.getLastClOrdID(); got != "" {
-		t.Fatalf("OnLogon unexpectedly created an order ID %q", got)
-	}
 }
 
 func TestApplicationLogoutClearsReadiness(t *testing.T) {
@@ -45,6 +42,69 @@ func TestApplicationLogoutClearsReadiness(t *testing.T) {
 	defer cancelWait()
 	if err := app.WaitForLogon(waitContext); err == nil {
 		t.Fatal("WaitForLogon succeeded after logout; expected context timeout")
+	}
+}
+
+func TestSetOrderInstrumentUsesOriginalStockSymbolAndSuffix(t *testing.T) {
+	msg := quickfix.NewMessage()
+	setOrderInstrument(msg, OrderParams{Symbol: "BRK.B"})
+
+	symbol, err := msg.Body.GetString(TagSymbol)
+	if err != nil || symbol != "BRK" {
+		t.Fatalf("Symbol = %q, %v; want BRK", symbol, err)
+	}
+	suffix, err := msg.Body.GetString(TagSymbolSfx)
+	if err != nil || suffix != "B" {
+		t.Fatalf("SymbolSfx = %q, %v; want B", suffix, err)
+	}
+}
+
+func TestSetOrderInstrumentPreservesOptionIdentity(t *testing.T) {
+	msg := quickfix.NewMessage()
+	setOrderInstrument(msg, OrderParams{
+		Symbol:             "TSLA",
+		SecurityType:       SecurityTypeOption,
+		MaturityMonthYear:  "202607",
+		MaturityDay:        "17",
+		PutOrCall:          PutOrCallCall,
+		StrikePrice:        "380",
+		ContractMultiplier: "100",
+	})
+
+	wants := map[quickfix.Tag]string{
+		TagSymbol:             "TSLA",
+		TagSecurityType:       SecurityTypeOption,
+		TagMaturityMonthYear:  "202607",
+		TagMaturityDay:        "17",
+		TagPutOrCall:          PutOrCallCall,
+		TagStrikePrice:        "380",
+		TagContractMultiplier: "100",
+	}
+	for tag, want := range wants {
+		got, err := msg.Body.GetString(tag)
+		if err != nil || got != want {
+			t.Errorf("tag %d = %q, %v; want %q", tag, got, err, want)
+		}
+	}
+}
+
+func TestValidateOrderRefRequiresExplicitIdentity(t *testing.T) {
+	tests := []struct {
+		name string
+		ref  OrderRef
+	}{
+		{name: "client order ID", ref: OrderRef{Account: "ACC", Order: OrderParams{Symbol: "MSFT", Side: SideSell}}},
+		{name: "account", ref: OrderRef{ClOrdID: "ORD-1", Order: OrderParams{Symbol: "MSFT", Side: SideSell}}},
+		{name: "symbol", ref: OrderRef{ClOrdID: "ORD-1", Account: "ACC", Order: OrderParams{Side: SideSell}}},
+		{name: "side", ref: OrderRef{ClOrdID: "ORD-1", Account: "ACC", Order: OrderParams{Symbol: "MSFT"}}},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if err := validateOrderRef(test.ref); err == nil {
+				t.Fatal("validateOrderRef returned no error")
+			}
+		})
 	}
 }
 

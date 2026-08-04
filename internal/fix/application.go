@@ -23,7 +23,6 @@ import (
 type Application struct {
 	mu          sync.RWMutex
 	sessionID   quickfix.SessionID // Stores the ID of the current connection.
-	lastClOrdID string             // Stores the ID of the last order sent by the legacy follow-up methods.
 	loggedOn    bool
 	stateChange chan struct{}
 }
@@ -93,18 +92,6 @@ func (a *Application) currentSessionID() quickfix.SessionID {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return a.sessionID
-}
-
-func (a *Application) setLastClOrdID(clOrdID string) {
-	a.mu.Lock()
-	a.lastClOrdID = clOrdID
-	a.mu.Unlock()
-}
-
-func (a *Application) getLastClOrdID() string {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	return a.lastClOrdID
 }
 
 // ToAdmin is called before sending an administrative message (Logon, Heartbeat).
@@ -198,6 +185,38 @@ type OrderParams struct {
 	TradingSes   string // Tag 336
 }
 
+// OrderRef contains the identity required by FIX follow-up messages. Callers
+// receive it after a successful new-order send and pass it explicitly when
+// requesting status, replacement, or cancellation. This avoids hidden
+// "last-order" state and preserves the original instrument and side.
+type OrderRef struct {
+	ClOrdID string
+	Account string
+	Order   OrderParams
+}
+
+// OrderStatusRequestParams describes the existing supported status request.
+type OrderStatusRequestParams struct {
+	Order OrderRef
+}
+
+// ReplaceOrderParams describes a cancel/replace request. Qty is used for
+// share/contract and fractional orders; Notional is used for dollar orders.
+type ReplaceOrderParams struct {
+	Order      OrderRef
+	Qty        string
+	Notional   string
+	OrdType    string
+	LimitPrice string
+	StopPrice  string
+}
+
+// CancelOrderParams describes a cancellation of one explicitly identified
+// order.
+type CancelOrderParams struct {
+	Order OrderRef
+}
+
 // MultilegOrderParams describes one multi-leg order, such as a vertical spread
 // or a stock-and-option combination. It keeps the same simple style as
 // OrderParams, but it has a slice of legs because one FIX message carries
@@ -235,7 +254,7 @@ type MultilegLegParams struct {
 }
 
 // SendOrder constructs and sends a "New Order Single" message to the server.
-func (a *Application) SendOrder(p OrderParams) string {
+func (a *Application) SendOrder(p OrderParams) (OrderRef, error) {
 	// 1. Create a new empty message
 	msg := quickfix.NewMessage()
 
@@ -259,7 +278,6 @@ func (a *Application) SendOrder(p OrderParams) string {
 
 	clOrdID := fmt.Sprintf("ORD-%d", time.Now().UnixNano())
 	msg.Body.SetField(TagClOrdID, quickfix.FIXString(clOrdID))
-	a.setLastClOrdID(clOrdID)
 
 	// Symbology handling for suffixes, e.g. BRK.B
 	symbol, symbolSfx, hasSfx := strings.Cut(p.Symbol, ".")
@@ -302,7 +320,7 @@ func (a *Application) SendOrder(p OrderParams) string {
 
 	msg.Body.SetField(TagSide, quickfix.FIXString(p.Side))
 	// Standardized format for TransactTime
-	msg.Body.SetField(TagTransactTime, quickfix.FIXString(time.Now().Format("20060102-15:04:05.000")))
+	msg.Body.SetField(TagTransactTime, quickfix.FIXString(fixTimestamp(time.Now())))
 
 	// Handling Quantity vs Notional
 	if p.Notional != "" {
@@ -334,13 +352,8 @@ func (a *Application) SendOrder(p OrderParams) string {
 	}
 
 	if p.IsFractional {
-		msg.Header.SetField(TagTargetSubID, quickfix.FIXString("FRAC"))
-		// Raptor-specific fractional quantity tag
-		msg.Header.SetField(TagTargetRaptorFractional, quickfix.FIXString(p.Qty))
-		// Round the qty up for Tag 38 if fractional, as Tag 38 expects integer for standard FIX
-		if qtyFloat, err := strconv.ParseFloat(p.Qty, 64); err == nil {
-			roundedQty := math.Ceil(qtyFloat)
-			msg.Body.SetField(TagOrderQty, quickfix.FIXString(fmt.Sprintf("%.0f", roundedQty)))
+		if err := setFractionalQuantity(msg, p.Qty); err != nil {
+			return OrderRef{}, err
 		}
 	}
 
@@ -355,17 +368,18 @@ func (a *Application) SendOrder(p OrderParams) string {
 	err := quickfix.SendToTarget(msg, a.currentSessionID())
 	if err != nil {
 		log.Printf("Error: Failed to send order: %s", err)
+		return OrderRef{}, err
 	}
-	return clOrdID
+	return OrderRef{ClOrdID: clOrdID, Account: account, Order: p}, nil
 }
 
 // SendMultilegOrder constructs and sends a FIX 4.4 NewOrderMultileg message.
 // This is used for strategies where the OMS should treat multiple legs as one
 // tied package, such as vertical spreads, covered calls, rolls, and married puts.
-func (a *Application) SendMultilegOrder(p MultilegOrderParams) string {
+func (a *Application) SendMultilegOrder(p MultilegOrderParams) (string, error) {
 	if len(p.Legs) == 0 {
 		log.Printf("Action: No legs provided for multi-leg order.")
-		return ""
+		return "", fmt.Errorf("multi-leg order requires at least one leg")
 	}
 
 	// 1. Create a new empty message and mark it as NewOrderMultileg (35=AB).
@@ -381,7 +395,6 @@ func (a *Application) SendMultilegOrder(p MultilegOrderParams) string {
 
 	clOrdID := fmt.Sprintf("MLG-%d", time.Now().UnixNano())
 	msg.Body.SetField(TagClOrdID, quickfix.FIXString(clOrdID))
-	a.setLastClOrdID(clOrdID)
 
 	msg.Body.SetField(TagSymbol, quickfix.FIXString(p.Symbol))
 	if p.SecurityType != "" {
@@ -474,150 +487,192 @@ func (a *Application) SendMultilegOrder(p MultilegOrderParams) string {
 	err := quickfix.SendToTarget(msg, a.currentSessionID())
 	if err != nil {
 		log.Printf("Error: Failed to send multi-leg order: %s", err)
+		return "", err
 	}
-	return clOrdID
+	return clOrdID, nil
 }
 
-// SendOrderStatusRequest constructs and sends an "Order Status Request" message.
-func (a *Application) SendOrderStatusRequest() {
-	lastClOrdID := a.getLastClOrdID()
-	if lastClOrdID == "" {
-		log.Printf("Action: No previous order to check status for.")
-		return
+// SendOrderStatusRequest constructs and sends an Order Status Request for the
+// explicit order supplied by the caller.
+func (a *Application) SendOrderStatusRequest(p OrderStatusRequestParams) error {
+	if err := validateOrderRef(p.Order); err != nil {
+		return err
 	}
 
-	// 1. Create a new empty message
 	msg := quickfix.NewMessage()
-
-	// 2. Set the Header fields
-	//    MsgType 'H' tells the server this is an Order Status Request
 	msg.Header.SetField(TagMsgType, quickfix.FIXString(MsgTypeOrderStatusRequest))
+	msg.Body.SetField(TagClOrdID, quickfix.FIXString(p.Order.ClOrdID))
+	msg.Body.SetField(TagAccount, quickfix.FIXString(p.Order.Account))
+	setOrderInstrument(msg, p.Order.Order)
+	msg.Body.SetField(TagSide, quickfix.FIXString(p.Order.Order.Side))
 
-	// 3. Set the Body fields
-
-	// ClOrdID: The ID of the order we want to check
-	msg.Body.SetField(TagClOrdID, quickfix.FIXString(lastClOrdID))
-
-	// Side: Must match the original order
-	msg.Body.SetField(TagSide, quickfix.FIXString(SideBuy))
-
-	// Symbol: Must match the original order
-	msg.Body.SetField(TagSymbol, quickfix.FIXString("AAPL")) //todo fix hardcode
-
-	// 4. Send the message
-	log.Printf("Action: Sending Order Status Request (ID: %s)...", lastClOrdID)
-	err := quickfix.SendToTarget(msg, a.currentSessionID())
-	if err != nil {
-		log.Printf("Error: Failed to send status request: %s", err)
+	log.Printf("Action: Sending Order Status Request (ID: %s)...", p.Order.ClOrdID)
+	if err := quickfix.SendToTarget(msg, a.currentSessionID()); err != nil {
+		return fmt.Errorf("send order status request: %w", err)
 	}
+	return nil
 }
 
-// SendReplaceOrder constructs and sends an "Order Cancel/Replace Request" message.
-func (a *Application) SendReplaceOrder(qty string, ordType string, price string) {
-	lastClOrdID := a.getLastClOrdID()
-	if lastClOrdID == "" {
-		log.Printf("Action: No previous order to replace.")
-		return
+// SendReplaceOrder constructs and sends an Order Cancel/Replace Request for an
+// explicitly identified order and returns the new order reference.
+func (a *Application) SendReplaceOrder(p ReplaceOrderParams) (OrderRef, error) {
+	if err := validateOrderRef(p.Order); err != nil {
+		return OrderRef{}, err
+	}
+	if p.OrdType == "" {
+		return OrderRef{}, fmt.Errorf("replace order type is required")
+	}
+	if p.Qty == "" && p.Notional == "" {
+		return OrderRef{}, fmt.Errorf("replace quantity or notional is required")
+	}
+	if p.Qty != "" && p.Notional != "" {
+		return OrderRef{}, fmt.Errorf("replace quantity and notional cannot both be set")
 	}
 
-	// 1. Create a new empty message
-	msg := quickfix.NewMessage()
-
-	// 2. Set the Header fields
-	//    MsgType 'G' tells the server this is an Order Cancel/Replace Request
-	msg.Header.SetField(TagMsgType, quickfix.FIXString(MsgTypeOrderReplaceRequest))
-
-	// 3. Set the Body fields
-
-	// OrigClOrdID: The ID of the order we want to replace
-	msg.Body.SetField(TagOrigClOrdID, quickfix.FIXString(lastClOrdID))
-
-	// ClOrdID: A NEW unique ID for the replace request itself
 	replaceClOrdID := fmt.Sprintf("REPL-%d", time.Now().UnixNano())
+	msg := quickfix.NewMessage()
+	msg.Header.SetField(TagMsgType, quickfix.FIXString(MsgTypeOrderReplaceRequest))
+	msg.Body.SetField(TagOrigClOrdID, quickfix.FIXString(p.Order.ClOrdID))
 	msg.Body.SetField(TagClOrdID, quickfix.FIXString(replaceClOrdID))
-
-	// Account: Same account
-	account := os.Getenv("ACCOUNT_NUMBER")
-	if account == "" {
-		account = "FIX-TEST-ACCOUNT-1"
+	msg.Body.SetField(TagAccount, quickfix.FIXString(p.Order.Account))
+	if p.Order.Order.SecurityType != SecurityTypeOption {
+		msg.Body.SetField(TagRule80A, quickfix.FIXString(Rule80AAgency))
 	}
-	msg.Body.SetField(TagAccount, quickfix.FIXString(account))
+	setOrderInstrument(msg, p.Order.Order)
+	msg.Body.SetField(TagSide, quickfix.FIXString(p.Order.Order.Side))
+	msg.Body.SetField(TagTransactTime, quickfix.FIXString(fixTimestamp(time.Now())))
+	msg.Body.SetField(TagOrdType, quickfix.FIXString(p.OrdType))
 
-	// All replaces marked as Agency (Tag 47=A)
-	msg.Body.SetField(TagRule80A, quickfix.FIXString(Rule80AAgency))
-
-	// Symbol: Must match the original order
-	msg.Body.SetField(TagSymbol, quickfix.FIXString("AAPL")) //todo fix hardcode
-
-	// Side: Must match the original order
-	msg.Body.SetField(TagSide, quickfix.FIXString(SideBuy))
-
-	// TransactTime: Current UTC timestamp
-	msg.Body.SetField(TagTransactTime, quickfix.FIXString(time.Now().Format("20060102-15:04:05.000")))
-
-	// MODIFICATIONS
-	msg.Body.SetField(TagOrderQty, quickfix.FIXString(qty))
-	msg.Body.SetField(TagOrdType, quickfix.FIXString(ordType))
-	if ordType == OrdTypeLimit && price != "" {
-		msg.Body.SetField(TagPrice, quickfix.FIXString(price))
+	if p.Notional != "" {
+		msg.Body.SetField(TagCashOrderQty, quickfix.FIXString(p.Notional))
+	} else {
+		msg.Body.SetField(TagOrderQty, quickfix.FIXString(p.Qty))
+	}
+	if p.LimitPrice != "" {
+		msg.Body.SetField(TagPrice, quickfix.FIXString(p.LimitPrice))
+	}
+	if p.StopPrice != "" {
+		msg.Body.SetField(TagStopPx, quickfix.FIXString(p.StopPrice))
+	}
+	if p.Order.Order.TIF != "" {
+		msg.Body.SetField(TagTimeInForce, quickfix.FIXString(p.Order.Order.TIF))
+	}
+	if p.Order.Order.OpenClose != "" {
+		msg.Body.SetField(TagOpenClose, quickfix.FIXString(p.Order.Order.OpenClose))
+	}
+	if p.Order.Order.ExecInst != "" {
+		msg.Body.SetField(TagExecInst, quickfix.FIXString(p.Order.Order.ExecInst))
+	}
+	if p.Order.Order.SettlTyp != "" {
+		msg.Body.SetField(TagSettlmntTyp, quickfix.FIXString(p.Order.Order.SettlTyp))
+	}
+	if p.Order.Order.SecurityType == "" && p.Order.Order.TradingSes != "" {
+		msg.Body.SetField(TagTradingSessionID, quickfix.FIXString(p.Order.Order.TradingSes))
+	}
+	if p.Order.Order.Side == SideSellShort {
+		msg.Body.SetField(TagLocateReqd, quickfix.FIXString("N"))
+		msg.Body.SetField(TagLocateID, quickfix.FIXString("LOCATE-ID-123"))
+	}
+	if p.Order.Order.IsFractional {
+		if err := setFractionalQuantity(msg, p.Qty); err != nil {
+			return OrderRef{}, err
+		}
 	}
 
-	// 4. Send the message
-	log.Printf("Action: Sending Order Replace Request (Target ID: %s, New ID: %s)...", lastClOrdID, replaceClOrdID)
+	log.Printf("Action: Sending Order Replace Request (Target ID: %s, New ID: %s)...", p.Order.ClOrdID, replaceClOrdID)
+	if err := quickfix.SendToTarget(msg, a.currentSessionID()); err != nil {
+		return OrderRef{}, fmt.Errorf("send replace order: %w", err)
+	}
 
-	// Crucial: Update our last ID to the new one
-	a.setLastClOrdID(replaceClOrdID)
+	updatedOrder := p.Order.Order
+	updatedOrder.Qty = p.Qty
+	updatedOrder.Notional = p.Notional
+	updatedOrder.OrdType = p.OrdType
+	updatedOrder.LimitPrice = p.LimitPrice
+	updatedOrder.StopPrice = p.StopPrice
+	return OrderRef{ClOrdID: replaceClOrdID, Account: p.Order.Account, Order: updatedOrder}, nil
+}
 
-	err := quickfix.SendToTarget(msg, a.currentSessionID())
-	if err != nil {
-		log.Printf("Error: Failed to send replace request: %s", err)
+// SendCancelOrder constructs and sends an Order Cancel Request for the explicit
+// order supplied by the caller.
+func (a *Application) SendCancelOrder(p CancelOrderParams) (string, error) {
+	if err := validateOrderRef(p.Order); err != nil {
+		return "", err
+	}
+
+	cancelClOrdID := fmt.Sprintf("CAN-%d", time.Now().UnixNano())
+	msg := quickfix.NewMessage()
+	msg.Header.SetField(TagMsgType, quickfix.FIXString(MsgTypeOrderCancelRequest))
+	msg.Body.SetField(TagOrigClOrdID, quickfix.FIXString(p.Order.ClOrdID))
+	msg.Body.SetField(TagClOrdID, quickfix.FIXString(cancelClOrdID))
+	msg.Body.SetField(TagAccount, quickfix.FIXString(p.Order.Account))
+	setOrderInstrument(msg, p.Order.Order)
+	msg.Body.SetField(TagSide, quickfix.FIXString(p.Order.Order.Side))
+	msg.Body.SetField(TagTransactTime, quickfix.FIXString(fixTimestamp(time.Now())))
+
+	log.Printf("Action: Sending Order Cancel Request (Target ID: %s, Cancel ID: %s)...", p.Order.ClOrdID, cancelClOrdID)
+	if err := quickfix.SendToTarget(msg, a.currentSessionID()); err != nil {
+		return "", fmt.Errorf("send cancel order: %w", err)
+	}
+	return cancelClOrdID, nil
+}
+
+func validateOrderRef(ref OrderRef) error {
+	if ref.ClOrdID == "" {
+		return fmt.Errorf("order client ID is required")
+	}
+	if ref.Account == "" {
+		return fmt.Errorf("order account is required")
+	}
+	if ref.Order.Symbol == "" {
+		return fmt.Errorf("order symbol is required")
+	}
+	if ref.Order.Side == "" {
+		return fmt.Errorf("order side is required")
+	}
+	return nil
+}
+
+// setOrderInstrument writes the original instrument identity needed by follow-up
+// messages. Option fields are retained instead of reducing every order to a
+// stock symbol.
+func setOrderInstrument(msg *quickfix.Message, order OrderParams) {
+	symbol, symbolSfx, hasSfx := strings.Cut(order.Symbol, ".")
+	msg.Body.SetField(TagSymbol, quickfix.FIXString(symbol))
+	if hasSfx && symbolSfx != "" {
+		msg.Body.SetField(TagSymbolSfx, quickfix.FIXString(symbolSfx))
+	}
+	if order.SecurityType != "" {
+		msg.Body.SetField(TagSecurityType, quickfix.FIXString(order.SecurityType))
+	}
+	if order.MaturityMonthYear != "" {
+		msg.Body.SetField(TagMaturityMonthYear, quickfix.FIXString(order.MaturityMonthYear))
+	}
+	if order.MaturityDay != "" {
+		msg.Body.SetField(TagMaturityDay, quickfix.FIXString(order.MaturityDay))
+	}
+	if order.PutOrCall != "" {
+		msg.Body.SetField(TagPutOrCall, quickfix.FIXString(order.PutOrCall))
+	}
+	if order.StrikePrice != "" {
+		msg.Body.SetField(TagStrikePrice, quickfix.FIXString(order.StrikePrice))
+	}
+	if order.ContractMultiplier != "" {
+		msg.Body.SetField(TagContractMultiplier, quickfix.FIXString(order.ContractMultiplier))
 	}
 }
 
-// SendCancelOrder constructs and sends an "Order Cancel Request" message.
-func (a *Application) SendCancelOrder() {
-	lastClOrdID := a.getLastClOrdID()
-	if lastClOrdID == "" {
-		log.Printf("Action: No previous order to cancel.")
-		return
-	}
-
-	// 1. Create a new empty message
-	msg := quickfix.NewMessage()
-
-	// 2. Set the Header fields
-	//    MsgType 'F' tells the server this is an Order Cancel Request
-	msg.Header.SetField(TagMsgType, quickfix.FIXString(MsgTypeOrderCancelRequest))
-
-	// 3. Set the Body fields
-
-	// OrigClOrdID: The ID of the order we want to cancel
-	msg.Body.SetField(TagOrigClOrdID, quickfix.FIXString(lastClOrdID))
-
-	// ClOrdID: A NEW unique ID for the cancel request itself
-	cancelClOrdID := fmt.Sprintf("CAN-%d", time.Now().UnixNano())
-	msg.Body.SetField(TagClOrdID, quickfix.FIXString(cancelClOrdID))
-
-	// Account: Same account
-	account := os.Getenv("ACCOUNT_NUMBER")
-	if account == "" {
-		account = "FIX-TEST-ACCOUNT-1"
-	}
-	msg.Body.SetField(TagAccount, quickfix.FIXString(account))
-
-	// Symbol: Must match the original order //todo fix hardcode
-	msg.Body.SetField(TagSymbol, quickfix.FIXString("AAPL"))
-
-	// Side: Must match the original order
-	msg.Body.SetField(TagSide, quickfix.FIXString(SideBuy))
-
-	// TransactTime: Current UTC timestamp
-	msg.Body.SetField(TagTransactTime, quickfix.FIXString(time.Now().Format("20060102-15:04:05.000")))
-
-	// 4. Send the message
-	log.Printf("Action: Sending Order Cancel Request (Target ID: %s, Cancel ID: %s)...", lastClOrdID, cancelClOrdID)
-	err := quickfix.SendToTarget(msg, a.currentSessionID())
+func setFractionalQuantity(msg *quickfix.Message, qty string) error {
+	qtyFloat, err := strconv.ParseFloat(qty, 64)
 	if err != nil {
-		log.Printf("Error: Failed to send cancel request: %s", err)
+		return fmt.Errorf("invalid fractional quantity %q: %w", qty, err)
 	}
+	msg.Header.SetField(TagTargetSubID, quickfix.FIXString("FRAC"))
+	msg.Header.SetField(TagTargetRaptorFractional, quickfix.FIXString(qty))
+	msg.Body.SetField(TagOrderQty, quickfix.FIXString(fmt.Sprintf("%.0f", math.Ceil(qtyFloat))))
+	return nil
+}
+
+func fixTimestamp(value time.Time) string {
+	return value.UTC().Format("20060102-15:04:05.000")
 }

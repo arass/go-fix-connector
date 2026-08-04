@@ -6,6 +6,10 @@ import internalfix "github.com/arass/fix-protocol-go-example/internal/fix"
 // Aliases intentionally avoid allocating or copying into duplicate internal
 // DTOs when a request is handed to the message builder.
 type OrderParams = internalfix.OrderParams
+type OrderRef = internalfix.OrderRef
+type OrderStatusRequestParams = internalfix.OrderStatusRequestParams
+type ReplaceOrderParams = internalfix.ReplaceOrderParams
+type CancelOrderParams = internalfix.CancelOrderParams
 type MultilegOrderParams = internalfix.MultilegOrderParams
 type MultilegLegParams = internalfix.MultilegLegParams
 
