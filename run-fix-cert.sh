@@ -97,4 +97,4 @@ echo "System: Verified local FIX package: $resolved_fix_dir"
 #    "$@" passes all arguments from this script directly to the go run command.
 echo "System: Starting application with args: $@"
 echo "-----------------------------------------------------------------------------"
-go run cmd/fixtest/main.go "$@"
+go run ./cmd/fixtest "$@"

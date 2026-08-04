@@ -260,7 +260,7 @@ Press **Ctrl+C** in your terminal to stop the application gracefully.
 To run the certification application:
 
 ```bash
-go run cmd/fixtest/main.go
+go run ./cmd/fixtest
 ```
 
 ## Certification Scenarios Covered
