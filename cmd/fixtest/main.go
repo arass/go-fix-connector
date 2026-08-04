@@ -109,10 +109,9 @@ func waitNext(reader *bufio.Reader, scenarioName string) {
 	}
 }
 
-// sendOrderForFollowUp sends an order whose reference is needed by a later
-// certification step. A send failure is reported, but it never terminates the
-// real-time FIX process or prevents unrelated scenarios from continuing.
-func sendOrderForFollowUp(client *fix.Client, params fix.OrderParams) fix.OrderRef {
+// sendOrder sends an order whose reference is needed by a later certification
+// step. A failure is reported without terminating the real-time FIX process.
+func sendOrder(client *fix.Client, params fix.OrderParams) fix.OrderRef {
 	order, err := client.SendOrder(params)
 	if err != nil {
 		log.Printf("TestRunner: Prerequisite order failed; dependent step will be skipped: %s", err)
@@ -136,17 +135,15 @@ func sendCancel(client *fix.Client, order fix.OrderRef) {
 
 // sendReplace sends a dependent replacement without terminating the runner if
 // either the prerequisite order or replacement fails.
-func sendReplace(client *fix.Client, params fix.ReplaceOrderParams) fix.OrderRef {
+func sendReplace(client *fix.Client, params fix.ReplaceOrderParams) {
 	if params.Order.ClOrdID == "" {
 		log.Printf("TestRunner: Skipping replace because the prerequisite order was not sent")
-		return fix.OrderRef{}
+		return
 	}
-	order, err := client.SendReplaceOrder(params)
+	_, err := client.SendReplaceOrder(params)
 	if err != nil {
 		log.Printf("TestRunner: Replace request failed; continuing: %s", err)
-		return fix.OrderRef{}
 	}
-	return order
 }
 
 func testSides(app *fix.Client, r *bufio.Reader) {
@@ -254,12 +251,12 @@ func testFractional(app *fix.Client, r *bufio.Reader) {
 	app.SendOrder(fix.OrderParams{Symbol: "TSLA", Side: fix.SideBuy, Qty: ".50", OrdType: fix.OrdTypeLimit, LimitPrice: "401", TIF: fix.TimeInForceGTC, IsFractional: true})
 
 	waitNext(r, "Scenario 41: Cancel Fractional Order")
-	order := sendOrderForFollowUp(app, fix.OrderParams{Symbol: "TSLA", Side: fix.SideBuy, Qty: ".50", OrdType: fix.OrdTypeLimit, LimitPrice: "401", TIF: fix.TimeInForceGTC, IsFractional: true})
+	order := sendOrder(app, fix.OrderParams{Symbol: "TSLA", Side: fix.SideBuy, Qty: ".50", OrdType: fix.OrdTypeLimit, LimitPrice: "401", TIF: fix.TimeInForceGTC, IsFractional: true})
 	waitNext(r, "Confirm Cancel Fractional")
 	sendCancel(app, order)
 
 	waitNext(r, "Scenario 42: Replace Fractional Order")
-	order = sendOrderForFollowUp(app, fix.OrderParams{Symbol: "TSLA", Side: fix.SideBuy, Qty: ".10", OrdType: fix.OrdTypeLimit, LimitPrice: "402", IsFractional: true})
+	order = sendOrder(app, fix.OrderParams{Symbol: "TSLA", Side: fix.SideBuy, Qty: ".10", OrdType: fix.OrdTypeLimit, LimitPrice: "402", IsFractional: true})
 	waitNext(r, "Confirm Replace Fractional")
 	sendReplace(app, fix.ReplaceOrderParams{Order: order, Qty: ".10", OrdType: fix.OrdTypeLimit, LimitPrice: "403"})
 }
@@ -276,12 +273,12 @@ func testNotional(app *fix.Client, r *bufio.Reader) {
 	app.SendOrder(fix.OrderParams{Symbol: "TSLA", Side: fix.SideBuy, Notional: "150", OrdType: fix.OrdTypeLimit, LimitPrice: "450", TIF: fix.TimeInForceGTC})
 
 	waitNext(r, "Scenario 46: Cancel Notional Order")
-	order := sendOrderForFollowUp(app, fix.OrderParams{Symbol: "TSLA", Side: fix.SideBuy, Notional: "175", OrdType: fix.OrdTypeMarket})
+	order := sendOrder(app, fix.OrderParams{Symbol: "TSLA", Side: fix.SideBuy, Notional: "175", OrdType: fix.OrdTypeMarket})
 	waitNext(r, "Confirm Cancel Notional")
 	sendCancel(app, order)
 
 	waitNext(r, "Scenario 47: Replace Notional Order")
-	order = sendOrderForFollowUp(app, fix.OrderParams{Symbol: "TSLA", Side: fix.SideBuy, Notional: "180", OrdType: fix.OrdTypeMarket})
+	order = sendOrder(app, fix.OrderParams{Symbol: "TSLA", Side: fix.SideBuy, Notional: "180", OrdType: fix.OrdTypeMarket})
 	waitNext(r, "Confirm Replace Notional")
 	sendReplace(app, fix.ReplaceOrderParams{Order: order, Notional: "180", OrdType: fix.OrdTypeMarket})
 }
@@ -464,7 +461,7 @@ func testOptionsRQD(app *fix.Client, r *bufio.Reader) {
 	})
 
 	waitNext(r, "Scenario 60 / S-008: BTO TSLA 20260717 380 Call LMT 0.25 DAY then cancel")
-	optionOrder := sendOrderForFollowUp(app, fix.OrderParams{
+	optionOrder := sendOrder(app, fix.OrderParams{
 		Symbol:             "TSLA",
 		SecurityType:       fix.SecurityTypeOption,
 		MaturityMonthYear:  "202607",
@@ -887,7 +884,7 @@ func testOptionsComplexRQD(app *fix.Client, r *bufio.Reader) {
 func testMisc(app *fix.Client, r *bufio.Reader) {
 	waitNext(r, "--- Group: MISC SCENARIOS ---")
 	waitNext(r, "Scenario 27: Partial Fill & Cancel - Buy 1600 LCID MKT")
-	order := sendOrderForFollowUp(app, fix.OrderParams{Symbol: "LCID", Side: fix.SideBuy, Qty: "1600", OrdType: fix.OrdTypeMarket})
+	order := sendOrder(app, fix.OrderParams{Symbol: "LCID", Side: fix.SideBuy, Qty: "1600", OrdType: fix.OrdTypeMarket})
 	waitNext(r, "Confirm Cancel Partial")
 	sendCancel(app, order)
 
@@ -895,12 +892,12 @@ func testMisc(app *fix.Client, r *bufio.Reader) {
 	app.SendOrder(fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeMarket})
 
 	waitNext(r, "Scenario 29: Cancel an Acknowledged Order")
-	order = sendOrderForFollowUp(app, fix.OrderParams{Symbol: "BRK.B", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeStop, StopPrice: "500"})
+	order = sendOrder(app, fix.OrderParams{Symbol: "BRK.B", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeStop, StopPrice: "500"})
 	waitNext(r, "Confirm Cancel Ack'd")
 	sendCancel(app, order)
 
 	waitNext(r, "Scenario 30: Increase Quantity and Price")
-	order = sendOrderForFollowUp(app, fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "2", OrdType: fix.OrdTypeLimit, LimitPrice: "450"})
+	order = sendOrder(app, fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "2", OrdType: fix.OrdTypeLimit, LimitPrice: "450"})
 	waitNext(r, "Confirm Replace (Increase)")
 	sendReplace(app, fix.ReplaceOrderParams{Order: order, Qty: "3", OrdType: fix.OrdTypeLimit, LimitPrice: "450"})
 
@@ -908,17 +905,17 @@ func testMisc(app *fix.Client, r *bufio.Reader) {
 	app.SendOrder(fix.OrderParams{Symbol: "LCID", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeLimit, LimitPrice: "2500"})
 
 	waitNext(r, "Scenario 32: Reject Cxl/Replace Request")
-	order = sendOrderForFollowUp(app, fix.OrderParams{Symbol: "LCID", Side: fix.SideBuy, Qty: "3", OrdType: fix.OrdTypeLimit, LimitPrice: "5"})
+	order = sendOrder(app, fix.OrderParams{Symbol: "LCID", Side: fix.SideBuy, Qty: "3", OrdType: fix.OrdTypeLimit, LimitPrice: "5"})
 	waitNext(r, "Confirm Replace (Expect Reject)")
 	sendReplace(app, fix.ReplaceOrderParams{Order: order, Qty: "3", OrdType: fix.OrdTypeLimit, LimitPrice: "5"})
 
 	waitNext(r, "Scenario 33: Market to Limit")
-	order = sendOrderForFollowUp(app, fix.OrderParams{Symbol: "LCID", Side: fix.SideBuy, Qty: "2600", OrdType: fix.OrdTypeMarket})
+	order = sendOrder(app, fix.OrderParams{Symbol: "LCID", Side: fix.SideBuy, Qty: "2600", OrdType: fix.OrdTypeMarket})
 	waitNext(r, "Confirm Replace (Mkt to Lmt)")
 	sendReplace(app, fix.ReplaceOrderParams{Order: order, Qty: "2600", OrdType: fix.OrdTypeLimit, LimitPrice: "3.00"})
 
 	waitNext(r, "Scenario 34: Limit to Market")
-	order = sendOrderForFollowUp(app, fix.OrderParams{Symbol: "LCID", Side: fix.SideBuy, Qty: "5", OrdType: fix.OrdTypeLimit, LimitPrice: "5.02"})
+	order = sendOrder(app, fix.OrderParams{Symbol: "LCID", Side: fix.SideBuy, Qty: "5", OrdType: fix.OrdTypeLimit, LimitPrice: "5.02"})
 	waitNext(r, "Confirm Replace (Lmt to Mkt)")
 	sendReplace(app, fix.ReplaceOrderParams{Order: order, Qty: "5", OrdType: fix.OrdTypeMarket})
 

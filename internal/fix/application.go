@@ -514,19 +514,21 @@ func (a *Application) SendOrderStatusRequest(p OrderStatusRequestParams) error {
 }
 
 // SendReplaceOrder constructs and sends an Order Cancel/Replace Request for an
-// explicitly identified order and returns the new order reference.
-func (a *Application) SendReplaceOrder(p ReplaceOrderParams) (OrderRef, error) {
+// explicitly identified order. It returns only the outbound replacement
+// request's ClOrdID for response correlation. The requested changes must not be
+// treated as accepted order state until the FIX server confirms them.
+func (a *Application) SendReplaceOrder(p ReplaceOrderParams) (string, error) {
 	if err := validateOrderRef(p.Order); err != nil {
-		return OrderRef{}, err
+		return "", err
 	}
 	if p.OrdType == "" {
-		return OrderRef{}, fmt.Errorf("replace order type is required")
+		return "", fmt.Errorf("replace order type is required")
 	}
 	if p.Qty == "" && p.Notional == "" {
-		return OrderRef{}, fmt.Errorf("replace quantity or notional is required")
+		return "", fmt.Errorf("replace quantity or notional is required")
 	}
 	if p.Qty != "" && p.Notional != "" {
-		return OrderRef{}, fmt.Errorf("replace quantity and notional cannot both be set")
+		return "", fmt.Errorf("replace quantity and notional cannot both be set")
 	}
 
 	replaceClOrdID := fmt.Sprintf("REPL-%d", time.Now().UnixNano())
@@ -575,22 +577,15 @@ func (a *Application) SendReplaceOrder(p ReplaceOrderParams) (OrderRef, error) {
 	}
 	if p.Order.Order.IsFractional {
 		if err := setFractionalQuantity(msg, p.Qty); err != nil {
-			return OrderRef{}, err
+			return "", err
 		}
 	}
 
 	log.Printf("Action: Sending Order Replace Request (Target ID: %s, New ID: %s)...", p.Order.ClOrdID, replaceClOrdID)
 	if err := quickfix.SendToTarget(msg, a.currentSessionID()); err != nil {
-		return OrderRef{}, fmt.Errorf("send replace order: %w", err)
+		return "", fmt.Errorf("send replace order: %w", err)
 	}
-
-	updatedOrder := p.Order.Order
-	updatedOrder.Qty = p.Qty
-	updatedOrder.Notional = p.Notional
-	updatedOrder.OrdType = p.OrdType
-	updatedOrder.LimitPrice = p.LimitPrice
-	updatedOrder.StopPrice = p.StopPrice
-	return OrderRef{ClOrdID: replaceClOrdID, Account: p.Order.Account, Order: updatedOrder}, nil
+	return replaceClOrdID, nil
 }
 
 // SendCancelOrder constructs and sends an Order Cancel Request for the explicit

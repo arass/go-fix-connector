@@ -169,9 +169,10 @@ func (c *Client) SendOrderStatusRequest(params OrderStatusRequestParams) error {
 	return c.application.SendOrderStatusRequest(params)
 }
 
-// SendReplaceOrder replaces an explicitly identified order and returns the new
-// reference to use for any later follow-up request.
-func (c *Client) SendReplaceOrder(params ReplaceOrderParams) (OrderRef, error) {
+// SendReplaceOrder sends a replacement request and returns its client order ID
+// for correlation. It does not report the requested state as accepted; callers
+// must wait for the server's FIX response.
+func (c *Client) SendReplaceOrder(params ReplaceOrderParams) (string, error) {
 	return c.application.SendReplaceOrder(params)
 }
 
