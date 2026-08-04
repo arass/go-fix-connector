@@ -93,6 +93,7 @@ if err := client.WaitForLogon(ctx); err != nil {
 }
 
 order, err := client.SendOrder(fix.OrderParams{
+	Account: "CUSTOMER-ACCOUNT-123",
 	Symbol:  "AAPL",
 	Side:    fix.SideBuy,
 	Qty:     "1",

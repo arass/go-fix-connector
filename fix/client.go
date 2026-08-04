@@ -9,6 +9,7 @@ package fix
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 
 	internalfix "github.com/arass/fix-protocol-go-example/internal/fix"
@@ -18,6 +19,10 @@ import (
 // ErrAlreadyStarted is returned when Start is called more than once for the
 // same Client. Create a new Client if a stopped FIX engine must be restarted.
 var ErrAlreadyStarted = errors.New("FIX client has already been started")
+
+// ErrNotLoggedOn means an application message was requested without a usable
+// logged-on FIX session.
+var ErrNotLoggedOn = errors.New("FIX client is not logged on")
 
 // Option changes an advanced engine dependency while constructing a Client.
 // Most callers need only NewClient(settings); the options mainly support CLI
@@ -76,6 +81,9 @@ type Client struct {
 func NewClient(settings *quickfix.Settings, options ...Option) (*Client, error) {
 	if settings == nil {
 		return nil, errors.New("FIX settings are required")
+	}
+	if sessionCount := len(settings.SessionSettings()); sessionCount != 1 {
+		return nil, fmt.Errorf("exactly one FIX session is supported; settings contain %d", sessionCount)
 	}
 
 	configuration := clientOptions{
@@ -166,16 +174,25 @@ func (c *Client) Stop() {
 // SendOrder submits one supported single-leg order and returns the reference
 // required by status, replace, and cancel requests.
 func (c *Client) SendOrder(params OrderParams) (OrderRef, error) {
+	if err := c.requireLoggedOn(); err != nil {
+		return OrderRef{}, err
+	}
 	return c.application.SendOrder(params)
 }
 
 // SendMultilegOrder submits one supported multi-leg order.
 func (c *Client) SendMultilegOrder(params MultilegOrderParams) (string, error) {
+	if err := c.requireLoggedOn(); err != nil {
+		return "", err
+	}
 	return c.application.SendMultilegOrder(params)
 }
 
 // SendOrderStatusRequest requests status for an explicitly identified order.
 func (c *Client) SendOrderStatusRequest(params OrderStatusRequestParams) error {
+	if err := c.requireLoggedOn(); err != nil {
+		return err
+	}
 	return c.application.SendOrderStatusRequest(params)
 }
 
@@ -183,10 +200,28 @@ func (c *Client) SendOrderStatusRequest(params OrderStatusRequestParams) error {
 // for correlation. It does not report the requested state as accepted; callers
 // must wait for the server's FIX response.
 func (c *Client) SendReplaceOrder(params ReplaceOrderParams) (string, error) {
+	if err := c.requireLoggedOn(); err != nil {
+		return "", err
+	}
 	return c.application.SendReplaceOrder(params)
 }
 
 // SendCancelOrder cancels an explicitly identified order.
 func (c *Client) SendCancelOrder(params CancelOrderParams) (string, error) {
+	if err := c.requireLoggedOn(); err != nil {
+		return "", err
+	}
 	return c.application.SendCancelOrder(params)
+}
+
+func (c *Client) requireLoggedOn() error {
+	c.mu.Lock()
+	started := c.started
+	stopped := c.stopped
+	c.mu.Unlock()
+
+	if !started || stopped || !c.application.IsLoggedOn() {
+		return ErrNotLoggedOn
+	}
+	return nil
 }

@@ -17,6 +17,10 @@ import (
 // testDelay is the duration to pause between sending test orders in automatic mode.
 const testDelay = 2 * time.Second
 
+// defaultCertificationAccount preserves the certification tool's historical
+// convenience behavior. The reusable library itself has no default account.
+const defaultCertificationAccount = "FIX-TEST-ACCOUNT-1"
+
 // runNonOptionsScenarios controls the stock, settlement, fractional, notional,
 // extended-hours, and misc scenarios.
 //
@@ -61,6 +65,13 @@ func main() {
 	}
 	defer client.Stop()
 
+	account := os.Getenv("ACCOUNT_NUMBER")
+	if account == "" {
+		account = defaultCertificationAccount
+		log.Printf("TestRunner: ACCOUNT_NUMBER is not set; using certification account %q", account)
+	}
+	app := &certificationClient{Client: client, account: account}
+
 	// 4. Wait for Logon before starting tests
 	log.Println("TestRunner: Waiting for FIX Logon...")
 	logonContext, cancelLogonWait := context.WithTimeout(context.Background(), 10*time.Second)
@@ -74,20 +85,20 @@ func main() {
 	reader := bufio.NewReader(os.Stdin)
 
 	if runNonOptionsScenarios {
-		testSides(client, reader)
-		testOrderTypes(client, reader)
-		testExecInst(client, reader)
-		testSymbology(client, reader)
-		testTIF(client, reader)
-		testSettlement(client, reader)
-		testFractional(client, reader)
-		testNotional(client, reader)
-		testExtendedHours(client, reader)
-		testMisc(client, reader)
+		testSides(app, reader)
+		testOrderTypes(app, reader)
+		testExecInst(app, reader)
+		testSymbology(app, reader)
+		testTIF(app, reader)
+		testSettlement(app, reader)
+		testFractional(app, reader)
+		testNotional(app, reader)
+		testExtendedHours(app, reader)
+		testMisc(app, reader)
 	}
-	testOptions(client, reader) // New options test group
-	testOptionsRQD(client, reader)
-	testOptionsComplexRQD(client, reader)
+	testOptions(app, reader) // New options test group
+	testOptionsRQD(app, reader)
+	testOptionsComplexRQD(app, reader)
 
 	// 6. Keep running for a few seconds to see final responses
 	log.Println("TestRunner: All scenarios sent. Waiting for responses...")
@@ -109,9 +120,27 @@ func waitNext(reader *bufio.Reader, scenarioName string) {
 	}
 }
 
+// certificationClient applies the certification account to each scenario while
+// leaving account selection explicit in the reusable API. Production callers
+// set OrderParams.Account independently for every order.
+type certificationClient struct {
+	*fix.Client
+	account string
+}
+
+func (c *certificationClient) SendOrder(params fix.OrderParams) (fix.OrderRef, error) {
+	params.Account = c.account
+	return c.Client.SendOrder(params)
+}
+
+func (c *certificationClient) SendMultilegOrder(params fix.MultilegOrderParams) (string, error) {
+	params.Account = c.account
+	return c.Client.SendMultilegOrder(params)
+}
+
 // sendOrder sends an order whose reference is needed by a later certification
 // step. A failure is reported without terminating the real-time FIX process.
-func sendOrder(client *fix.Client, params fix.OrderParams) fix.OrderRef {
+func sendOrder(client *certificationClient, params fix.OrderParams) fix.OrderRef {
 	order, err := client.SendOrder(params)
 	if err != nil {
 		log.Printf("TestRunner: Prerequisite order failed; dependent step will be skipped: %s", err)
@@ -123,7 +152,7 @@ func sendOrder(client *fix.Client, params fix.OrderParams) fix.OrderRef {
 // sendCancel sends a dependent cancel when its prerequisite order succeeded.
 // Missing references are expected after a failed new-order send and are skipped
 // rather than treated as a reason to stop the process.
-func sendCancel(client *fix.Client, order fix.OrderRef) {
+func sendCancel(client *certificationClient, order fix.OrderRef) {
 	if order.ClOrdID == "" {
 		log.Printf("TestRunner: Skipping cancel because the prerequisite order was not sent")
 		return
@@ -135,7 +164,7 @@ func sendCancel(client *fix.Client, order fix.OrderRef) {
 
 // sendReplace sends a dependent replacement without terminating the runner if
 // either the prerequisite order or replacement fails.
-func sendReplace(client *fix.Client, params fix.ReplaceOrderParams) {
+func sendReplace(client *certificationClient, params fix.ReplaceOrderParams) {
 	if params.Order.ClOrdID == "" {
 		log.Printf("TestRunner: Skipping replace because the prerequisite order was not sent")
 		return
@@ -146,7 +175,7 @@ func sendReplace(client *fix.Client, params fix.ReplaceOrderParams) {
 	}
 }
 
-func testSides(app *fix.Client, r *bufio.Reader) {
+func testSides(app *certificationClient, r *bufio.Reader) {
 	waitNext(r, "--- Group: SIDES ---")
 	waitNext(r, "Scenario 1: Buy AAPL MKT")
 	app.SendOrder(fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeMarket, TIF: fix.TimeInForceDay})
@@ -158,7 +187,7 @@ func testSides(app *fix.Client, r *bufio.Reader) {
 	app.SendOrder(fix.OrderParams{Symbol: "QQQ", Side: fix.SideSellShort, Qty: "1", OrdType: fix.OrdTypeLimit, LimitPrice: "650", TIF: fix.TimeInForceDay})
 }
 
-func testOrderTypes(app *fix.Client, r *bufio.Reader) {
+func testOrderTypes(app *certificationClient, r *bufio.Reader) {
 	waitNext(r, "--- Group: ORDER TYPE ---")
 	waitNext(r, "Scenario 4: MKT - Buy 1 AAPL")
 	app.SendOrder(fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeMarket, TIF: fix.TimeInForceDay})
@@ -176,7 +205,7 @@ func testOrderTypes(app *fix.Client, r *bufio.Reader) {
 	app.SendOrder(fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeLimitOnClose, LimitPrice: "150", TIF: fix.TimeInForceDay})
 }
 
-func testExecInst(app *fix.Client, r *bufio.Reader) {
+func testExecInst(app *certificationClient, r *bufio.Reader) {
 	waitNext(r, "--- Group: EXEC INST ---")
 	waitNext(r, "Scenario 10: Not Held - Buy 100 BKNG MKT")
 	app.SendOrder(fix.OrderParams{Symbol: "BKNG", Side: fix.SideBuy, Qty: "100", OrdType: fix.OrdTypeMarket, TIF: fix.TimeInForceDay, ExecInst: fix.ExecInstNotHeld})
@@ -185,13 +214,13 @@ func testExecInst(app *fix.Client, r *bufio.Reader) {
 	app.SendOrder(fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeMarket, TIF: fix.TimeInForceDay, ExecInst: fix.ExecInstHeld})
 }
 
-func testSymbology(app *fix.Client, r *bufio.Reader) {
+func testSymbology(app *certificationClient, r *bufio.Reader) {
 	waitNext(r, "--- Group: SYMBOLOGY ---")
 	waitNext(r, "Scenario 12: Symbol Suffix - Buy 1 BRK.B @ 500 STP")
 	app.SendOrder(fix.OrderParams{Symbol: "BRK.B", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeStop, StopPrice: "500", TIF: fix.TimeInForceDay})
 }
 
-func testTIF(app *fix.Client, r *bufio.Reader) {
+func testTIF(app *certificationClient, r *bufio.Reader) {
 	waitNext(r, "--- Group: TIF ---")
 	waitNext(r, "Scenario 13: TIF Day - Buy 1 AAPL MKT")
 	app.SendOrder(fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeMarket, TIF: fix.TimeInForceDay})
@@ -206,7 +235,7 @@ func testTIF(app *fix.Client, r *bufio.Reader) {
 	app.SendOrder(fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeMarket, TIF: fix.TimeInForceFOK})
 }
 
-func testSettlement(app *fix.Client, r *bufio.Reader) {
+func testSettlement(app *certificationClient, r *bufio.Reader) {
 	waitNext(r, "--- Group: SETTLEMENT ---")
 	waitNext(r, "Scenario 17: Regular")
 	app.SendOrder(fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeMarket, TIF: fix.TimeInForceDay, SettlTyp: fix.SettlmntTypRegular})
@@ -239,7 +268,7 @@ func testSettlement(app *fix.Client, r *bufio.Reader) {
 	app.SendOrder(fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeMarket, TIF: fix.TimeInForceDay, SettlTyp: fix.SettlmntTypTplus5})
 }
 
-func testFractional(app *fix.Client, r *bufio.Reader) {
+func testFractional(app *certificationClient, r *bufio.Reader) {
 	waitNext(r, "--- Group: FRACTIONAL ---")
 	waitNext(r, "Scenario 38: Fractional MKT Buy .25 AMZN")
 	app.SendOrder(fix.OrderParams{Symbol: "AMZN", Side: fix.SideBuy, Qty: ".25", OrdType: fix.OrdTypeMarket, IsFractional: true})
@@ -261,7 +290,7 @@ func testFractional(app *fix.Client, r *bufio.Reader) {
 	sendReplace(app, fix.ReplaceOrderParams{Order: order, Qty: ".10", OrdType: fix.OrdTypeLimit, LimitPrice: "403"})
 }
 
-func testNotional(app *fix.Client, r *bufio.Reader) {
+func testNotional(app *certificationClient, r *bufio.Reader) {
 	waitNext(r, "--- Group: NOTIONAL ---")
 	waitNext(r, "Scenario 43: Notional MKT Buy $100 TSLA")
 	app.SendOrder(fix.OrderParams{Symbol: "TSLA", Side: fix.SideBuy, Notional: "100", OrdType: fix.OrdTypeMarket})
@@ -283,7 +312,7 @@ func testNotional(app *fix.Client, r *bufio.Reader) {
 	sendReplace(app, fix.ReplaceOrderParams{Order: order, Notional: "180", OrdType: fix.OrdTypeMarket})
 }
 
-func testExtendedHours(app *fix.Client, r *bufio.Reader) {
+func testExtendedHours(app *certificationClient, r *bufio.Reader) {
 	waitNext(r, "--- Group: EXTENDED HOURS ---")
 	waitNext(r, "Scenario 48: AM Only DIA")
 	app.SendOrder(fix.OrderParams{Symbol: "DIA", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeLimit, LimitPrice: "450", TradingSes: fix.TradingSessionAM})
@@ -295,7 +324,7 @@ func testExtendedHours(app *fix.Client, r *bufio.Reader) {
 	app.SendOrder(fix.OrderParams{Symbol: "DIA", Side: fix.SideBuy, Qty: "3", OrdType: fix.OrdTypeLimit, LimitPrice: "452", TradingSes: fix.TradingSessionBoth})
 }
 
-func testOptions(app *fix.Client, r *bufio.Reader) {
+func testOptions(app *certificationClient, r *bufio.Reader) {
 	waitNext(r, "--- Group: OPTIONS ---")
 	waitNext(r, "Scenario 51: Buy META Call Option (20260522, Strike 595)")
 	app.SendOrder(fix.OrderParams{
@@ -332,7 +361,7 @@ func testOptions(app *fix.Client, r *bufio.Reader) {
 	})
 }
 
-func testOptionsRQD(app *fix.Client, r *bufio.Reader) {
+func testOptionsRQD(app *certificationClient, r *bufio.Reader) {
 	waitNext(r, "--- Group: OPTIONS RQD ---")
 
 	waitNext(r, "Scenario 53 / S-001: BTO AAPL 20260717 270 Call MKT DAY")
@@ -585,7 +614,7 @@ func testOptionsRQD(app *fix.Client, r *bufio.Reader) {
 	})
 }
 
-func testOptionsComplexRQD(app *fix.Client, r *bufio.Reader) {
+func testOptionsComplexRQD(app *certificationClient, r *bufio.Reader) {
 	waitNext(r, "--- Group: OPTIONS COMPLEX RQD ---")
 
 	waitNext(r, "Scenario 67: NVDA Debit Call Spread - Buy 250 Call / Sell 275 Call for 3.00 debit")
@@ -881,7 +910,7 @@ func testOptionsComplexRQD(app *fix.Client, r *bufio.Reader) {
 	})
 }
 
-func testMisc(app *fix.Client, r *bufio.Reader) {
+func testMisc(app *certificationClient, r *bufio.Reader) {
 	waitNext(r, "--- Group: MISC SCENARIOS ---")
 	waitNext(r, "Scenario 27: Partial Fill & Cancel - Buy 1600 LCID MKT")
 	order := sendOrder(app, fix.OrderParams{Symbol: "LCID", Side: fix.SideBuy, Qty: "1600", OrdType: fix.OrdTypeMarket})

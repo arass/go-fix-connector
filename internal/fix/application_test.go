@@ -15,6 +15,39 @@ func TestNewApplication(t *testing.T) {
 	}
 }
 
+func TestSendOrderRequiresAccount(t *testing.T) {
+	app := NewApplication()
+	ref, err := app.SendOrder(OrderParams{
+		Symbol:  "AAPL",
+		Side:    SideBuy,
+		Qty:     "1",
+		OrdType: OrdTypeMarket,
+	})
+	if err == nil {
+		t.Fatal("SendOrder returned no error for a missing account")
+	}
+	if ref.ClOrdID != "" {
+		t.Fatalf("SendOrder returned an ID for an invalid request: %q", ref.ClOrdID)
+	}
+}
+
+func TestSendMultilegOrderRequiresAccount(t *testing.T) {
+	app := NewApplication()
+	id, err := app.SendMultilegOrder(MultilegOrderParams{
+		Symbol:  "AAPL",
+		Side:    SideBuy,
+		Qty:     "1",
+		OrdType: OrdTypeMarket,
+		Legs:    []MultilegLegParams{{Symbol: "AAPL"}},
+	})
+	if err == nil {
+		t.Fatal("SendMultilegOrder returned no error for a missing account")
+	}
+	if id != "" {
+		t.Fatalf("SendMultilegOrder returned an ID for an invalid request: %q", id)
+	}
+}
+
 // TestApplicationLogonIsPassive protects an important library guarantee:
 // logging on only updates connection state. It must not start the old automatic
 // AAPL order/status/replace/cancel demonstration.

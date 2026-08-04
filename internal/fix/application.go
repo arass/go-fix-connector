@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log"
 	"math"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -99,6 +98,14 @@ func (a *Application) currentSessionID() quickfix.SessionID {
 	return a.sessionID
 }
 
+// IsLoggedOn reports whether the configured FIX session is currently ready for
+// application messages.
+func (a *Application) IsLoggedOn() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.loggedOn
+}
+
 // ToAdmin is called before sending an administrative message (Logon, Heartbeat).
 // You can use this to add Username/Password to the Logon message if needed.
 func (a *Application) ToAdmin(msg *quickfix.Message, sessionID quickfix.SessionID) {
@@ -181,7 +188,10 @@ func (a *Application) FromApp(msg *quickfix.Message, sessionID quickfix.SessionI
 
 // OrderParams is a helper struct to avoid long parameter lists in SendOrder
 type OrderParams struct {
-	Symbol string
+	// Account is FIX Tag 1. It is required on every request because production
+	// callers may route different orders through different accounts.
+	Account string
+	Symbol  string
 
 	// Options-Specific
 	SecurityType       string // Tag 167
@@ -242,6 +252,7 @@ type CancelOrderParams struct {
 // OrderParams, but it has a slice of legs because one FIX message carries
 // several related instruments.
 type MultilegOrderParams struct {
+	Account      string // FIX Tag 1; required for every multi-leg request
 	Symbol       string // Top-level strategy symbol, usually the shared underlying symbol
 	SecurityType string // Top-level security type; defaults to MLEG for multi-leg orders
 	Side         string // Top-level net side: Buy for debit orders, Sell for credit orders
@@ -275,6 +286,10 @@ type MultilegLegParams struct {
 
 // SendOrder constructs and sends a "New Order Single" message to the server.
 func (a *Application) SendOrder(p OrderParams) (OrderRef, error) {
+	if p.Account == "" {
+		return OrderRef{}, fmt.Errorf("order account is required")
+	}
+
 	// 1. Create a new empty message
 	msg := quickfix.NewMessage()
 
@@ -283,11 +298,7 @@ func (a *Application) SendOrder(p OrderParams) (OrderRef, error) {
 
 	// 3. Set the Body fields
 
-	account := os.Getenv("ACCOUNT_NUMBER")
-	if account == "" {
-		account = "FIX-TEST-ACCOUNT-1"
-	}
-	msg.Body.SetField(TagAccount, quickfix.FIXString(account))
+	msg.Body.SetField(TagAccount, quickfix.FIXString(p.Account))
 
 	// Most orders are marked as Agency (Tag 47=A).
 	// RQD asked us to omit Tag 47 entirely for options orders, so we only set
@@ -390,13 +401,16 @@ func (a *Application) SendOrder(p OrderParams) (OrderRef, error) {
 		log.Printf("Error: Failed to send order: %s", err)
 		return OrderRef{}, err
 	}
-	return OrderRef{ClOrdID: clOrdID, Account: account, Order: p}, nil
+	return OrderRef{ClOrdID: clOrdID, Account: p.Account, Order: p}, nil
 }
 
 // SendMultilegOrder constructs and sends a FIX 4.4 NewOrderMultileg message.
 // This is used for strategies where the OMS should treat multiple legs as one
 // tied package, such as vertical spreads, covered calls, rolls, and married puts.
 func (a *Application) SendMultilegOrder(p MultilegOrderParams) (string, error) {
+	if p.Account == "" {
+		return "", fmt.Errorf("multi-leg order account is required")
+	}
 	if len(p.Legs) == 0 {
 		log.Printf("Action: No legs provided for multi-leg order.")
 		return "", fmt.Errorf("multi-leg order requires at least one leg")
@@ -407,11 +421,7 @@ func (a *Application) SendMultilegOrder(p MultilegOrderParams) (string, error) {
 	msg.Header.SetField(TagMsgType, quickfix.FIXString(MsgTypeNewOrderMultileg))
 
 	// 2. Add top-level fields that describe the whole package.
-	account := os.Getenv("ACCOUNT_NUMBER")
-	if account == "" {
-		account = "FIX-TEST-ACCOUNT-1"
-	}
-	msg.Body.SetField(TagAccount, quickfix.FIXString(account))
+	msg.Body.SetField(TagAccount, quickfix.FIXString(p.Account))
 
 	clOrdID := fmt.Sprintf("MLG-%d", time.Now().UnixNano())
 	msg.Body.SetField(TagClOrdID, quickfix.FIXString(clOrdID))
