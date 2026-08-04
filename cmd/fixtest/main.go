@@ -56,7 +56,11 @@ func main() {
 	// 3. Create the public FIX client. Logging on is now always passive; no
 	// special test-mode flag is needed to suppress stray demonstration orders.
 	logFactory := &ConsoleLogFactory{}
-	client, err := fix.NewClient(appSettings, fix.WithLogFactory(logFactory))
+	client, err := fix.NewClient(
+		appSettings,
+		fix.WithLogFactory(logFactory),
+		fix.WithHandlers(newCertificationHandlers()),
+	)
 	if err != nil {
 		log.Fatalf("Critical Error: Could not create FIX client: %s", err)
 	}
