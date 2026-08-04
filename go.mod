@@ -1,4 +1,4 @@
-module thisgofix
+module github.com/arass/fix-protocol-go-example
 
 go 1.25.0
 

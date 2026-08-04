@@ -2,13 +2,14 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"flag"
 	"fmt"
 	"log"
 	"os"
 	"time"
 
-	"thisgofix/internal/fix"
+	"github.com/arass/fix-protocol-go-example/fix"
 
 	"github.com/quickfixgo/quickfix"
 )
@@ -47,56 +48,53 @@ func main() {
 		log.Fatalf("Critical Error: Config file format is invalid: %s", err)
 	}
 
-	// 3. Setup Application in TEST MODE
-	app := fix.NewApplication()
-	app.IsTestMode = true
-
-	messageStoreFactory := quickfix.NewMemoryStoreFactory()
+	// 3. Create the public FIX client. Logging on is now always passive; no
+	// special test-mode flag is needed to suppress stray demonstration orders.
 	logFactory := &ConsoleLogFactory{}
-
-	initiator, err := quickfix.NewInitiator(app, messageStoreFactory, appSettings, logFactory)
+	client, err := fix.NewClient(appSettings, fix.WithLogFactory(logFactory))
 	if err != nil {
-		log.Fatalf("Critical Error: Could not create Initiator: %s", err)
+		log.Fatalf("Critical Error: Could not create FIX client: %s", err)
 	}
 
-	if err := initiator.Start(); err != nil {
+	if err := client.Start(); err != nil {
 		log.Fatalf("Critical Error: Failed to start application: %s", err)
 	}
+	defer client.Stop()
 
 	// 4. Wait for Logon before starting tests
 	log.Println("TestRunner: Waiting for FIX Logon...")
-	select {
-	case <-app.OnLogonChan:
-		log.Println("TestRunner: Logged on. Starting scenarios...")
-	case <-time.After(10 * time.Second):
-		log.Fatalf("TestRunner: Timeout waiting for logon")
+	logonContext, cancelLogonWait := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelLogonWait()
+	if err := client.WaitForLogon(logonContext); err != nil {
+		log.Fatalf("TestRunner: Failed waiting for logon: %s", err)
 	}
+	log.Println("TestRunner: Logged on. Starting scenarios...")
 
 	// 5. Execute Scenarios (Categorized)
 	reader := bufio.NewReader(os.Stdin)
 
 	if runNonOptionsScenarios {
-		testSides(app, reader)
-		testOrderTypes(app, reader)
-		testExecInst(app, reader)
-		testSymbology(app, reader)
-		testTIF(app, reader)
-		testSettlement(app, reader)
-		testFractional(app, reader)
-		testNotional(app, reader)
-		testExtendedHours(app, reader)
-		testMisc(app, reader)
+		testSides(client, reader)
+		testOrderTypes(client, reader)
+		testExecInst(client, reader)
+		testSymbology(client, reader)
+		testTIF(client, reader)
+		testSettlement(client, reader)
+		testFractional(client, reader)
+		testNotional(client, reader)
+		testExtendedHours(client, reader)
+		testMisc(client, reader)
 	}
-	testOptions(app, reader) // New options test group
-	testOptionsRQD(app, reader)
-	testOptionsComplexRQD(app, reader)
+	testOptions(client, reader) // New options test group
+	testOptionsRQD(client, reader)
+	testOptionsComplexRQD(client, reader)
 
 	// 6. Keep running for a few seconds to see final responses
 	log.Println("TestRunner: All scenarios sent. Waiting for responses...")
 	time.Sleep(10 * time.Second)
 
 	log.Println("TestRunner: Stopping FIX Client...")
-	initiator.Stop()
+	client.Stop()
 }
 
 // waitNext handles the pause between cases, supporting both automatic delay and interactive mode.
@@ -111,7 +109,7 @@ func waitNext(reader *bufio.Reader, scenarioName string) {
 	}
 }
 
-func testSides(app *fix.Application, r *bufio.Reader) {
+func testSides(app *fix.Client, r *bufio.Reader) {
 	waitNext(r, "--- Group: SIDES ---")
 	waitNext(r, "Scenario 1: Buy AAPL MKT")
 	app.SendOrder(fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeMarket, TIF: fix.TimeInForceDay})
@@ -123,7 +121,7 @@ func testSides(app *fix.Application, r *bufio.Reader) {
 	app.SendOrder(fix.OrderParams{Symbol: "QQQ", Side: fix.SideSellShort, Qty: "1", OrdType: fix.OrdTypeLimit, LimitPrice: "650", TIF: fix.TimeInForceDay})
 }
 
-func testOrderTypes(app *fix.Application, r *bufio.Reader) {
+func testOrderTypes(app *fix.Client, r *bufio.Reader) {
 	waitNext(r, "--- Group: ORDER TYPE ---")
 	waitNext(r, "Scenario 4: MKT - Buy 1 AAPL")
 	app.SendOrder(fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeMarket, TIF: fix.TimeInForceDay})
@@ -141,7 +139,7 @@ func testOrderTypes(app *fix.Application, r *bufio.Reader) {
 	app.SendOrder(fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeLimitOnClose, LimitPrice: "150", TIF: fix.TimeInForceDay})
 }
 
-func testExecInst(app *fix.Application, r *bufio.Reader) {
+func testExecInst(app *fix.Client, r *bufio.Reader) {
 	waitNext(r, "--- Group: EXEC INST ---")
 	waitNext(r, "Scenario 10: Not Held - Buy 100 BKNG MKT")
 	app.SendOrder(fix.OrderParams{Symbol: "BKNG", Side: fix.SideBuy, Qty: "100", OrdType: fix.OrdTypeMarket, TIF: fix.TimeInForceDay, ExecInst: fix.ExecInstNotHeld})
@@ -150,13 +148,13 @@ func testExecInst(app *fix.Application, r *bufio.Reader) {
 	app.SendOrder(fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeMarket, TIF: fix.TimeInForceDay, ExecInst: fix.ExecInstHeld})
 }
 
-func testSymbology(app *fix.Application, r *bufio.Reader) {
+func testSymbology(app *fix.Client, r *bufio.Reader) {
 	waitNext(r, "--- Group: SYMBOLOGY ---")
 	waitNext(r, "Scenario 12: Symbol Suffix - Buy 1 BRK.B @ 500 STP")
 	app.SendOrder(fix.OrderParams{Symbol: "BRK.B", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeStop, StopPrice: "500", TIF: fix.TimeInForceDay})
 }
 
-func testTIF(app *fix.Application, r *bufio.Reader) {
+func testTIF(app *fix.Client, r *bufio.Reader) {
 	waitNext(r, "--- Group: TIF ---")
 	waitNext(r, "Scenario 13: TIF Day - Buy 1 AAPL MKT")
 	app.SendOrder(fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeMarket, TIF: fix.TimeInForceDay})
@@ -171,7 +169,7 @@ func testTIF(app *fix.Application, r *bufio.Reader) {
 	app.SendOrder(fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeMarket, TIF: fix.TimeInForceFOK})
 }
 
-func testSettlement(app *fix.Application, r *bufio.Reader) {
+func testSettlement(app *fix.Client, r *bufio.Reader) {
 	waitNext(r, "--- Group: SETTLEMENT ---")
 	waitNext(r, "Scenario 17: Regular")
 	app.SendOrder(fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeMarket, TIF: fix.TimeInForceDay, SettlTyp: fix.SettlmntTypRegular})
@@ -204,7 +202,7 @@ func testSettlement(app *fix.Application, r *bufio.Reader) {
 	app.SendOrder(fix.OrderParams{Symbol: "AAPL", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeMarket, TIF: fix.TimeInForceDay, SettlTyp: fix.SettlmntTypTplus5})
 }
 
-func testFractional(app *fix.Application, r *bufio.Reader) {
+func testFractional(app *fix.Client, r *bufio.Reader) {
 	waitNext(r, "--- Group: FRACTIONAL ---")
 	waitNext(r, "Scenario 38: Fractional MKT Buy .25 AMZN")
 	app.SendOrder(fix.OrderParams{Symbol: "AMZN", Side: fix.SideBuy, Qty: ".25", OrdType: fix.OrdTypeMarket, IsFractional: true})
@@ -226,7 +224,7 @@ func testFractional(app *fix.Application, r *bufio.Reader) {
 	app.SendReplaceOrder(".10", fix.OrdTypeLimit, "403")
 }
 
-func testNotional(app *fix.Application, r *bufio.Reader) {
+func testNotional(app *fix.Client, r *bufio.Reader) {
 	waitNext(r, "--- Group: NOTIONAL ---")
 	waitNext(r, "Scenario 43: Notional MKT Buy $100 TSLA")
 	app.SendOrder(fix.OrderParams{Symbol: "TSLA", Side: fix.SideBuy, Notional: "100", OrdType: fix.OrdTypeMarket})
@@ -248,7 +246,7 @@ func testNotional(app *fix.Application, r *bufio.Reader) {
 	app.SendReplaceOrder("180", fix.OrdTypeMarket, "")
 }
 
-func testExtendedHours(app *fix.Application, r *bufio.Reader) {
+func testExtendedHours(app *fix.Client, r *bufio.Reader) {
 	waitNext(r, "--- Group: EXTENDED HOURS ---")
 	waitNext(r, "Scenario 48: AM Only DIA")
 	app.SendOrder(fix.OrderParams{Symbol: "DIA", Side: fix.SideBuy, Qty: "1", OrdType: fix.OrdTypeLimit, LimitPrice: "450", TradingSes: fix.TradingSessionAM})
@@ -260,7 +258,7 @@ func testExtendedHours(app *fix.Application, r *bufio.Reader) {
 	app.SendOrder(fix.OrderParams{Symbol: "DIA", Side: fix.SideBuy, Qty: "3", OrdType: fix.OrdTypeLimit, LimitPrice: "452", TradingSes: fix.TradingSessionBoth})
 }
 
-func testOptions(app *fix.Application, r *bufio.Reader) {
+func testOptions(app *fix.Client, r *bufio.Reader) {
 	waitNext(r, "--- Group: OPTIONS ---")
 	waitNext(r, "Scenario 51: Buy META Call Option (20260522, Strike 595)")
 	app.SendOrder(fix.OrderParams{
@@ -297,7 +295,7 @@ func testOptions(app *fix.Application, r *bufio.Reader) {
 	})
 }
 
-func testOptionsRQD(app *fix.Application, r *bufio.Reader) {
+func testOptionsRQD(app *fix.Client, r *bufio.Reader) {
 	waitNext(r, "--- Group: OPTIONS RQD ---")
 
 	waitNext(r, "Scenario 53 / S-001: BTO AAPL 20260717 270 Call MKT DAY")
@@ -550,7 +548,7 @@ func testOptionsRQD(app *fix.Application, r *bufio.Reader) {
 	})
 }
 
-func testOptionsComplexRQD(app *fix.Application, r *bufio.Reader) {
+func testOptionsComplexRQD(app *fix.Client, r *bufio.Reader) {
 	waitNext(r, "--- Group: OPTIONS COMPLEX RQD ---")
 
 	waitNext(r, "Scenario 67: NVDA Debit Call Spread - Buy 250 Call / Sell 275 Call for 3.00 debit")
@@ -846,7 +844,7 @@ func testOptionsComplexRQD(app *fix.Application, r *bufio.Reader) {
 	})
 }
 
-func testMisc(app *fix.Application, r *bufio.Reader) {
+func testMisc(app *fix.Client, r *bufio.Reader) {
 	waitNext(r, "--- Group: MISC SCENARIOS ---")
 	waitNext(r, "Scenario 27: Partial Fill & Cancel - Buy 1600 LCID MKT")
 	app.SendOrder(fix.OrderParams{Symbol: "LCID", Side: fix.SideBuy, Qty: "1600", OrdType: fix.OrdTypeMarket})

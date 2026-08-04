@@ -16,7 +16,8 @@ This application is a FIX Protocol client built with Go and `quickfixgo`. It ser
 
 *   **`cmd/thisgofix/`**: Main application entry point.
 *   **`cmd/fixtest/`**: Certification test runner entry point.
-*   **`internal/fix/`**: Core logic and utilities.
+*   **`fix/`**: Small public API used by other Go projects and by both commands.
+*   **`internal/fix/`**: Private quickfixgo callbacks and message-building details.
     *   `application.go`: Implements `quickfix.Application` and high-level order methods.
     *   `constants.go`: Centralized FIX tags, message types, and enum values.
     *   `utils.go`: Helper functions for human-readable console output and translations.
@@ -51,6 +52,66 @@ If you need to change the server details, edit `config.cfg`.
 
 
 ## How to Run
+
+### Use from another Go project
+
+The public API deliberately exposes only the supported operations. Request
+structures are direct aliases of the structures used by the private message
+builder, so requests are not copied into duplicate internal DTOs.
+
+```go
+cfg, err := os.Open("config.cfg")
+if err != nil {
+	log.Fatal(err)
+}
+defer cfg.Close()
+
+settings, err := quickfix.ParseSettings(cfg)
+if err != nil {
+	log.Fatal(err)
+}
+
+client, err := fix.NewClient(settings)
+if err != nil {
+	log.Fatal(err)
+}
+if err := client.Start(); err != nil {
+	log.Fatal(err)
+}
+defer client.Stop()
+
+ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+defer cancel()
+if err := client.WaitForLogon(ctx); err != nil {
+	log.Fatal(err)
+}
+
+clientOrderID := client.SendOrder(fix.OrderParams{
+	Symbol:  "AAPL",
+	Side:    fix.SideBuy,
+	Qty:     "1",
+	OrdType: fix.OrdTypeMarket,
+	TIF:     fix.TimeInForceDay,
+})
+log.Printf("submitted order %s", clientOrderID)
+```
+
+Imports for the example:
+
+```go
+import (
+	"context"
+	"log"
+	"os"
+	"time"
+
+	"github.com/arass/fix-protocol-go-example/fix"
+	"github.com/quickfixgo/quickfix"
+)
+```
+
+Logging on is passive: the library does not submit demonstration or test orders
+automatically.
 
 ### Certification Test Runner
 To run the full suite of 50 scenarios:
@@ -125,7 +186,7 @@ Press **Ctrl+C** in your terminal to stop the application gracefully.
 To run the unit tests we added:
 
 ```bash
-go test ./internal/fix
+go test ./...
 ```
 
 
@@ -152,4 +213,6 @@ Check `ExecType` (Tag 150), not just the message type, to know the true status o
 
 ## Detailed Code Explanation
 
-The `internal/fix/application.go` file contains the core logic. Open it in your editor and read through the `Application` struct methods (`OnLogon`, `FromApp`, etc.) to see exactly how we handle events.
+The `fix` package is the supported API boundary. The `internal/fix` package
+contains private engine integration and message construction and should not be
+imported by application code.

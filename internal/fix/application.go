@@ -1,12 +1,14 @@
 package fix
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"math"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/quickfixgo/quickfix"
@@ -19,24 +21,26 @@ import (
 // Application is our custom struct that implements the quickfix.Application interface.
 // The FIX engine will call methods on this struct when events happen.
 type Application struct {
-	SessionID   quickfix.SessionID // Stores the ID of the current connection
-	LastClOrdID string             // Stores the ID of the last order sent (to allow cancelling/replacing/statusing it)
-	IsTestMode  bool               // If true, disables the automatic "New -> Status -> Replace -> Cancel" flow
-	OnLogonChan chan bool          // Channel to signal when logon is successful
+	mu          sync.RWMutex
+	sessionID   quickfix.SessionID // Stores the ID of the current connection.
+	lastClOrdID string             // Stores the ID of the last order sent by the legacy follow-up methods.
+	loggedOn    bool
+	stateChange chan struct{}
 }
 
 // NewApplication creates a new instance of our FIX application logic.
 func NewApplication() *Application {
 	return &Application{
-		IsTestMode:  false,
-		OnLogonChan: make(chan bool, 1),
+		stateChange: make(chan struct{}),
 	}
 }
 
 // OnCreate is called when a FIX session is created (before connecting).
 // We use this to save the SessionID for later use.
 func (a *Application) OnCreate(sessionID quickfix.SessionID) {
-	a.SessionID = sessionID
+	a.mu.Lock()
+	a.sessionID = sessionID
+	a.mu.Unlock()
 	log.Printf("Setup: Session created for %s", sessionID)
 }
 
@@ -44,41 +48,63 @@ func (a *Application) OnCreate(sessionID quickfix.SessionID) {
 // This is where we start our business logic (sending orders).
 func (a *Application) OnLogon(sessionID quickfix.SessionID) {
 	log.Printf("Connection: Logged On to %s", sessionID)
-
-	// Signal logon success
-	select {
-	case a.OnLogonChan <- true:
-	default:
-	}
-
-	if a.IsTestMode {
-		log.Printf("System: Application is in TEST MODE. Automatic flow disabled.")
-		return
-	}
-
-	// We send an order in a separate thread (goroutine) so we don't block the
-	// message processing loop. We wait 1 second to ensure everything is ready.
-	go func() {
-		time.Sleep(1 * time.Second)
-		a.SendOrder(OrderParams{Symbol: "AAPL", Side: SideBuy, Qty: "100", OrdType: OrdTypeMarket, TIF: TimeInForceDay, TradingSes: TradingSessionBoth})
-
-		// Wait 3 seconds, then request status
-		time.Sleep(3 * time.Second)
-		a.SendOrderStatusRequest()
-
-		// Wait 3 seconds, then try to modify (replace) it
-		time.Sleep(3 * time.Second)
-		a.SendReplaceOrder("200", OrdTypeLimit, "150.50")
-
-		// Wait 3 seconds and then try to cancel it
-		time.Sleep(3 * time.Second)
-		a.SendCancelOrder()
-	}()
+	a.setConnectionState(sessionID, true)
 }
 
 // OnLogout is called when we disconnect from the server.
 func (a *Application) OnLogout(sessionID quickfix.SessionID) {
+	a.setConnectionState(sessionID, false)
 	log.Printf("Connection: Logged Out from %s", sessionID)
+}
+
+// WaitForLogon blocks until the FIX engine reports a successful logon or the
+// caller's context is canceled. It is used by the small public API package.
+func (a *Application) WaitForLogon(ctx context.Context) error {
+	for {
+		a.mu.RLock()
+		if a.loggedOn {
+			a.mu.RUnlock()
+			return nil
+		}
+		stateChange := a.stateChange
+		a.mu.RUnlock()
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-stateChange:
+		}
+	}
+}
+
+// setConnectionState updates readiness and wakes every waiter. A fresh channel
+// is installed for the next state transition before the old one is closed.
+func (a *Application) setConnectionState(sessionID quickfix.SessionID, loggedOn bool) {
+	a.mu.Lock()
+	a.sessionID = sessionID
+	a.loggedOn = loggedOn
+	previous := a.stateChange
+	a.stateChange = make(chan struct{})
+	a.mu.Unlock()
+	close(previous)
+}
+
+func (a *Application) currentSessionID() quickfix.SessionID {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.sessionID
+}
+
+func (a *Application) setLastClOrdID(clOrdID string) {
+	a.mu.Lock()
+	a.lastClOrdID = clOrdID
+	a.mu.Unlock()
+}
+
+func (a *Application) getLastClOrdID() string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.lastClOrdID
 }
 
 // ToAdmin is called before sending an administrative message (Logon, Heartbeat).
@@ -233,7 +259,7 @@ func (a *Application) SendOrder(p OrderParams) string {
 
 	clOrdID := fmt.Sprintf("ORD-%d", time.Now().UnixNano())
 	msg.Body.SetField(TagClOrdID, quickfix.FIXString(clOrdID))
-	a.LastClOrdID = clOrdID
+	a.setLastClOrdID(clOrdID)
 
 	// Symbology handling for suffixes, e.g. BRK.B
 	symbol, symbolSfx, hasSfx := strings.Cut(p.Symbol, ".")
@@ -326,7 +352,7 @@ func (a *Application) SendOrder(p OrderParams) string {
 
 	// 4. Send the message to the session
 	log.Printf("Action: Sending New Order Single (ID: %s, Symbol: %s, Side: %s, Type: %s)...", clOrdID, p.Symbol, p.Side, p.OrdType)
-	err := quickfix.SendToTarget(msg, a.SessionID)
+	err := quickfix.SendToTarget(msg, a.currentSessionID())
 	if err != nil {
 		log.Printf("Error: Failed to send order: %s", err)
 	}
@@ -355,7 +381,7 @@ func (a *Application) SendMultilegOrder(p MultilegOrderParams) string {
 
 	clOrdID := fmt.Sprintf("MLG-%d", time.Now().UnixNano())
 	msg.Body.SetField(TagClOrdID, quickfix.FIXString(clOrdID))
-	a.LastClOrdID = clOrdID
+	a.setLastClOrdID(clOrdID)
 
 	msg.Body.SetField(TagSymbol, quickfix.FIXString(p.Symbol))
 	if p.SecurityType != "" {
@@ -445,7 +471,7 @@ func (a *Application) SendMultilegOrder(p MultilegOrderParams) string {
 	msg.Body.SetGroup(legs)
 
 	log.Printf("Action: Sending New Order Multileg (ID: %s, Symbol: %s, Legs: %d, Type: %s)...", clOrdID, p.Symbol, len(p.Legs), p.OrdType)
-	err := quickfix.SendToTarget(msg, a.SessionID)
+	err := quickfix.SendToTarget(msg, a.currentSessionID())
 	if err != nil {
 		log.Printf("Error: Failed to send multi-leg order: %s", err)
 	}
@@ -454,7 +480,8 @@ func (a *Application) SendMultilegOrder(p MultilegOrderParams) string {
 
 // SendOrderStatusRequest constructs and sends an "Order Status Request" message.
 func (a *Application) SendOrderStatusRequest() {
-	if a.LastClOrdID == "" {
+	lastClOrdID := a.getLastClOrdID()
+	if lastClOrdID == "" {
 		log.Printf("Action: No previous order to check status for.")
 		return
 	}
@@ -469,17 +496,17 @@ func (a *Application) SendOrderStatusRequest() {
 	// 3. Set the Body fields
 
 	// ClOrdID: The ID of the order we want to check
-	msg.Body.SetField(TagClOrdID, quickfix.FIXString(a.LastClOrdID))
+	msg.Body.SetField(TagClOrdID, quickfix.FIXString(lastClOrdID))
 
 	// Side: Must match the original order
 	msg.Body.SetField(TagSide, quickfix.FIXString(SideBuy))
 
 	// Symbol: Must match the original order
-	msg.Body.SetField(TagSymbol, quickfix.FIXString("AAPL"))
+	msg.Body.SetField(TagSymbol, quickfix.FIXString("AAPL")) //todo fix hardcode
 
 	// 4. Send the message
-	log.Printf("Action: Sending Order Status Request (ID: %s)...", a.LastClOrdID)
-	err := quickfix.SendToTarget(msg, a.SessionID)
+	log.Printf("Action: Sending Order Status Request (ID: %s)...", lastClOrdID)
+	err := quickfix.SendToTarget(msg, a.currentSessionID())
 	if err != nil {
 		log.Printf("Error: Failed to send status request: %s", err)
 	}
@@ -487,7 +514,8 @@ func (a *Application) SendOrderStatusRequest() {
 
 // SendReplaceOrder constructs and sends an "Order Cancel/Replace Request" message.
 func (a *Application) SendReplaceOrder(qty string, ordType string, price string) {
-	if a.LastClOrdID == "" {
+	lastClOrdID := a.getLastClOrdID()
+	if lastClOrdID == "" {
 		log.Printf("Action: No previous order to replace.")
 		return
 	}
@@ -502,7 +530,7 @@ func (a *Application) SendReplaceOrder(qty string, ordType string, price string)
 	// 3. Set the Body fields
 
 	// OrigClOrdID: The ID of the order we want to replace
-	msg.Body.SetField(TagOrigClOrdID, quickfix.FIXString(a.LastClOrdID))
+	msg.Body.SetField(TagOrigClOrdID, quickfix.FIXString(lastClOrdID))
 
 	// ClOrdID: A NEW unique ID for the replace request itself
 	replaceClOrdID := fmt.Sprintf("REPL-%d", time.Now().UnixNano())
@@ -519,7 +547,7 @@ func (a *Application) SendReplaceOrder(qty string, ordType string, price string)
 	msg.Body.SetField(TagRule80A, quickfix.FIXString(Rule80AAgency))
 
 	// Symbol: Must match the original order
-	msg.Body.SetField(TagSymbol, quickfix.FIXString("AAPL"))
+	msg.Body.SetField(TagSymbol, quickfix.FIXString("AAPL")) //todo fix hardcode
 
 	// Side: Must match the original order
 	msg.Body.SetField(TagSide, quickfix.FIXString(SideBuy))
@@ -535,12 +563,12 @@ func (a *Application) SendReplaceOrder(qty string, ordType string, price string)
 	}
 
 	// 4. Send the message
-	log.Printf("Action: Sending Order Replace Request (Target ID: %s, New ID: %s)...", a.LastClOrdID, replaceClOrdID)
+	log.Printf("Action: Sending Order Replace Request (Target ID: %s, New ID: %s)...", lastClOrdID, replaceClOrdID)
 
 	// Crucial: Update our last ID to the new one
-	a.LastClOrdID = replaceClOrdID
+	a.setLastClOrdID(replaceClOrdID)
 
-	err := quickfix.SendToTarget(msg, a.SessionID)
+	err := quickfix.SendToTarget(msg, a.currentSessionID())
 	if err != nil {
 		log.Printf("Error: Failed to send replace request: %s", err)
 	}
@@ -548,7 +576,8 @@ func (a *Application) SendReplaceOrder(qty string, ordType string, price string)
 
 // SendCancelOrder constructs and sends an "Order Cancel Request" message.
 func (a *Application) SendCancelOrder() {
-	if a.LastClOrdID == "" {
+	lastClOrdID := a.getLastClOrdID()
+	if lastClOrdID == "" {
 		log.Printf("Action: No previous order to cancel.")
 		return
 	}
@@ -563,7 +592,7 @@ func (a *Application) SendCancelOrder() {
 	// 3. Set the Body fields
 
 	// OrigClOrdID: The ID of the order we want to cancel
-	msg.Body.SetField(TagOrigClOrdID, quickfix.FIXString(a.LastClOrdID))
+	msg.Body.SetField(TagOrigClOrdID, quickfix.FIXString(lastClOrdID))
 
 	// ClOrdID: A NEW unique ID for the cancel request itself
 	cancelClOrdID := fmt.Sprintf("CAN-%d", time.Now().UnixNano())
@@ -576,7 +605,7 @@ func (a *Application) SendCancelOrder() {
 	}
 	msg.Body.SetField(TagAccount, quickfix.FIXString(account))
 
-	// Symbol: Must match the original order
+	// Symbol: Must match the original order //todo fix hardcode
 	msg.Body.SetField(TagSymbol, quickfix.FIXString("AAPL"))
 
 	// Side: Must match the original order
@@ -586,8 +615,8 @@ func (a *Application) SendCancelOrder() {
 	msg.Body.SetField(TagTransactTime, quickfix.FIXString(time.Now().Format("20060102-15:04:05.000")))
 
 	// 4. Send the message
-	log.Printf("Action: Sending Order Cancel Request (Target ID: %s, Cancel ID: %s)...", a.LastClOrdID, cancelClOrdID)
-	err := quickfix.SendToTarget(msg, a.SessionID)
+	log.Printf("Action: Sending Order Cancel Request (Target ID: %s, Cancel ID: %s)...", lastClOrdID, cancelClOrdID)
+	err := quickfix.SendToTarget(msg, a.currentSessionID())
 	if err != nil {
 		log.Printf("Error: Failed to send cancel request: %s", err)
 	}

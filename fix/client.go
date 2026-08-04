@@ -1,0 +1,182 @@
+// Package fix provides the small, supported public API for this FIX client.
+//
+// The quickfixgo Application implementation and FIX message-building details
+// remain in internal/fix. Applications importing this module work with Client
+// and the request structures re-exported by this package instead of depending
+// on engine callbacks, session state, or raw FIX tags.
+package fix
+
+import (
+	"context"
+	"errors"
+	"sync"
+
+	internalfix "github.com/arass/fix-protocol-go-example/internal/fix"
+	"github.com/quickfixgo/quickfix"
+)
+
+// ErrAlreadyStarted is returned when Start is called more than once for the
+// same Client. Create a new Client if a stopped FIX engine must be restarted.
+var ErrAlreadyStarted = errors.New("FIX client has already been started")
+
+// Option changes an advanced engine dependency while constructing a Client.
+// Most callers need only NewClient(settings); the options mainly support CLI
+// logging and specialized persistence.
+type Option func(*clientOptions)
+
+type clientOptions struct {
+	storeFactory quickfix.MessageStoreFactory
+	logFactory   quickfix.LogFactory
+}
+
+// WithMessageStoreFactory selects how quickfixgo persists sequence numbers and
+// messages. The default is an in-memory store, matching the original program.
+func WithMessageStoreFactory(factory quickfix.MessageStoreFactory) Option {
+	return func(options *clientOptions) {
+		if factory != nil {
+			options.storeFactory = factory
+		}
+	}
+}
+
+// WithLogFactory selects quickfixgo's protocol logger. The default discards
+// engine logs so importing this package does not unexpectedly write FIX data.
+func WithLogFactory(factory quickfix.LogFactory) Option {
+	return func(options *clientOptions) {
+		if factory != nil {
+			options.logFactory = factory
+		}
+	}
+}
+
+// Client owns one quickfixgo initiator and exposes only the FIX calls supported
+// by this project. Its fields are private so callers cannot alter engine state.
+type Client struct {
+	application *internalfix.Application
+	initiator   *quickfix.Initiator
+
+	mu      sync.Mutex
+	started bool
+	stopped bool
+}
+
+// NewClient constructs a FIX client from parsed quickfixgo session settings.
+// Construction does not open a connection and never sends an order. Call Start
+// and WaitForLogon before submitting requests.
+func NewClient(settings *quickfix.Settings, options ...Option) (*Client, error) {
+	if settings == nil {
+		return nil, errors.New("FIX settings are required")
+	}
+
+	configuration := clientOptions{
+		storeFactory: quickfix.NewMemoryStoreFactory(),
+		logFactory:   quickfix.NewNullLogFactory(),
+	}
+	for _, apply := range options {
+		if apply != nil {
+			apply(&configuration)
+		}
+	}
+
+	application := internalfix.NewApplication()
+	initiator, err := quickfix.NewInitiator(
+		application,
+		configuration.storeFactory,
+		settings,
+		configuration.logFactory,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	return &Client{
+		application: application,
+		initiator:   initiator,
+	}, nil
+}
+
+// Start starts the network initiator. A successful start only begins connection
+// attempts; use WaitForLogon to wait until the FIX session is ready.
+func (c *Client) Start() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.started {
+		return ErrAlreadyStarted
+	}
+	if c.stopped {
+		return errors.New("a stopped FIX client cannot be restarted")
+	}
+
+	if err := c.initiator.Start(); err != nil {
+		return err
+	}
+	c.started = true
+	return nil
+}
+
+// WaitForLogon waits for a successful FIX logon. The context should normally
+// include a timeout so startup cannot block forever when the server is offline.
+func (c *Client) WaitForLogon(ctx context.Context) error {
+	if ctx == nil {
+		return errors.New("WaitForLogon requires a non-nil context")
+	}
+
+	c.mu.Lock()
+	started := c.started
+	stopped := c.stopped
+	c.mu.Unlock()
+
+	if !started {
+		return errors.New("FIX client has not been started")
+	}
+	if stopped {
+		return errors.New("FIX client has been stopped")
+	}
+
+	return c.application.WaitForLogon(ctx)
+}
+
+// Stop shuts down the FIX initiator. It is safe to call more than once.
+func (c *Client) Stop() {
+	c.mu.Lock()
+	if c.stopped {
+		c.mu.Unlock()
+		return
+	}
+	c.stopped = true
+	started := c.started
+	c.mu.Unlock()
+
+	if started {
+		c.initiator.Stop()
+	}
+}
+
+// SendOrder submits one of the supported single-leg orders. It currently
+// retains the original implementation's return contract for compatibility.
+func (c *Client) SendOrder(params OrderParams) string {
+	return c.application.SendOrder(params)
+}
+
+// SendMultilegOrder submits one supported multi-leg order.
+func (c *Client) SendMultilegOrder(params MultilegOrderParams) string {
+	return c.application.SendMultilegOrder(params)
+}
+
+// SendOrderStatusRequest requests status for the last order sent by this
+// client. Replacing this legacy last-order behavior with explicit OrderRef
+// arguments remains required before the API conversion is complete.
+func (c *Client) SendOrderStatusRequest() {
+	c.application.SendOrderStatusRequest()
+}
+
+// SendReplaceOrder replaces the last order sent by this client.
+func (c *Client) SendReplaceOrder(qty string, ordType string, price string) {
+	c.application.SendReplaceOrder(qty, ordType, price)
+}
+
+// SendCancelOrder cancels the last order sent by this client.
+func (c *Client) SendCancelOrder() {
+	c.application.SendCancelOrder()
+}

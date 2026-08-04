@@ -15,7 +15,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	"thisgofix/internal/fix"
+	"github.com/arass/fix-protocol-go-example/fix"
 
 	"github.com/quickfixgo/quickfix"
 )
@@ -42,40 +42,34 @@ func main() {
 		log.Fatalf("Critical Error: Config file format is invalid: %s", err)
 	}
 
-	// 4. Create our Application instance (logic defined in internal/fix)
-	app := fix.NewApplication()
-
-	// 5. Create Log Factory (Using Custom ConsoleLogFactory to avoid import issues)
+	// 4. Create Log Factory (Using Custom ConsoleLogFactory to avoid import issues)
 	//    This will print all FIX messages to the console, which is great for debugging.
 	logFactory := &ConsoleLogFactory{}
 
-	// 6. Create Message Store Factory (Using MemoryStore to avoid compatibility issues)
-	messageStoreFactory := quickfix.NewMemoryStoreFactory()
-
-	// 7. Create the Initiator
-	//    The Initiator connects to the server (Client -> Server).
-	initiator, err := quickfix.NewInitiator(app, messageStoreFactory, appSettings, logFactory)
+	// 5. Create the public FIX client. The public package owns quickfixgo's
+	//    Application and Initiator details so other projects do not need to.
+	client, err := fix.NewClient(appSettings, fix.WithLogFactory(logFactory))
 	if err != nil {
-		log.Fatalf("Critical Error: Could not create Initiator: %s", err)
+		log.Fatalf("Critical Error: Could not create FIX client: %s", err)
 	}
 
-	// 8. Start the Initiator
+	// 6. Start the client
 	//    This opens the network connection and starts the FIX session.
 	log.Println("System: Starting FIX Client...")
-	if err := initiator.Start(); err != nil {
+	if err := client.Start(); err != nil {
 		log.Fatalf("Critical Error: Failed to start application: %s", err)
 	}
 
-	// 9. Keep running until the user hits Ctrl+C
+	// 7. Keep running until the user hits Ctrl+C
 	interrupt := make(chan os.Signal, 1)
 	signal.Notify(interrupt, os.Interrupt, syscall.SIGTERM)
 
 	// Block here until a signal is received
 	<-interrupt
 
-	// 10. Clean shutdown
+	// 8. Clean shutdown
 	log.Println("System: Stopping FIX Client...")
-	initiator.Stop()
+	client.Stop()
 }
 
 // -----------------------------------------------------------------------------
