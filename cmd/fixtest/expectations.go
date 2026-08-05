@@ -19,15 +19,16 @@ import (
 type certificationEventKind string
 
 const (
-	eventAccepted       certificationEventKind = "accepted"
-	eventPartialFill    certificationEventKind = "partial fill"
-	eventFilled         certificationEventKind = "filled"
-	eventCanceled       certificationEventKind = "canceled"
-	eventReplaced       certificationEventKind = "replaced"
-	eventRejected       certificationEventKind = "rejected"
-	eventCancelRejected certificationEventKind = "cancel rejected"
-	eventSessionReject  certificationEventKind = "session rejected"
-	eventUnknown        certificationEventKind = "unknown"
+	eventAccepted             certificationEventKind = "accepted"
+	eventPartialFill          certificationEventKind = "partial fill"
+	eventFilled               certificationEventKind = "filled"
+	eventCanceled             certificationEventKind = "canceled"
+	eventReplaced             certificationEventKind = "replaced"
+	eventRejected             certificationEventKind = "rejected"
+	eventCancelRejected       certificationEventKind = "cancel rejected"
+	eventSessionReject        certificationEventKind = "session rejected"
+	eventInfrastructureReject certificationEventKind = "infrastructure rejected"
+	eventUnknown              certificationEventKind = "unknown"
 )
 
 // scenarioExpectation states what may happen, what must happen, and which
@@ -155,6 +156,18 @@ func expectCancelRejected() scenarioExpectation {
 // above. OrdStatus is used first for final state; ExecType=5 identifies a
 // replace acknowledgement whose OrdStatus commonly remains New.
 func classifyExecutionReport(report fix.ExecutionReport) certificationEventKind {
+	// Raptor can return an ordinary rejected ExecutionReport when its downstream
+	// order-routing connection is unavailable. That is an environment failure,
+	// not a successful business rejection for scenarios that expect bad order
+	// data to be rejected.
+	rejectText := strings.ToLower(report.Text)
+	if report.OrdStatus == "8" &&
+		strings.Contains(rejectText, "auto reject") &&
+		strings.Contains(rejectText, "connection to") &&
+		strings.Contains(rejectText, " down") {
+		return eventInfrastructureReject
+	}
+
 	if report.ExecType == "5" {
 		return eventReplaced
 	}

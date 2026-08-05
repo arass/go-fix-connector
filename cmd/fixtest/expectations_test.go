@@ -18,6 +18,15 @@ func TestClassifyExecutionReport(t *testing.T) {
 		{name: "canceled", report: fix.ExecutionReport{ExecType: "4", OrdStatus: "4"}, want: eventCanceled},
 		{name: "replaced", report: fix.ExecutionReport{ExecType: "5", OrdStatus: "0"}, want: eventReplaced},
 		{name: "rejected", report: fix.ExecutionReport{ExecType: "8", OrdStatus: "8"}, want: eventRejected},
+		{
+			name: "downstream connection failure is not a valid business rejection",
+			report: fix.ExecutionReport{
+				ExecType:  "8",
+				OrdStatus: "8",
+				Text:      "Auto reject - connection to Rqd_Trafix_Outbound_Orders_UAT (TargetCompID = RQD_UAT) down",
+			},
+			want: eventInfrastructureReject,
+		},
 		{name: "unknown", report: fix.ExecutionReport{ExecType: "I", OrdStatus: "A"}, want: eventUnknown},
 	}
 
