@@ -54,13 +54,13 @@ private under `internal/fix`.
 ## Add the API to a Go Project
 
 ```bash
-go get github.com/arass/fix-protocol-go-example
+go get github.com/arass/go-fix-connector
 ```
 
 Application code should import:
 
 ```go
-import "github.com/arass/fix-protocol-go-example/fix"
+import "github.com/arass/go-fix-connector/fix"
 ```
 
 Do not import `internal/fix`. It is deliberately private and may change without
@@ -188,7 +188,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/arass/fix-protocol-go-example/fix"
+	"github.com/arass/go-fix-connector/fix"
 	"github.com/quickfixgo/quickfix"
 )
 ```

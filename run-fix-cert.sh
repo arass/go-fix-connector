@@ -69,7 +69,7 @@ go mod tidy
 # 6. Verify that Go will compile the FIX package from this checkout.
 # Refuse to connect if a module-path mismatch would use an older downloaded
 # package from Go's module cache.
-expected_module="github.com/arass/fix-protocol-go-example"
+expected_module="github.com/arass/go-fix-connector"
 actual_module="$(go list -m -f '{{.Path}}')"
 
 if [ "$actual_module" != "$expected_module" ]; then

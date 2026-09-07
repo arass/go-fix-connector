@@ -1,6 +1,6 @@
 package fix
 
-import internalfix "github.com/arass/fix-protocol-go-example/internal/fix"
+import internalfix "github.com/arass/go-fix-connector/internal/fix"
 
 // These aliases make the existing request structures the public API types.
 // Aliases intentionally avoid allocating or copying into duplicate internal

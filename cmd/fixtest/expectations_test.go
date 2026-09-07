@@ -3,7 +3,7 @@ package main
 import (
 	"testing"
 
-	"github.com/arass/fix-protocol-go-example/fix"
+	"github.com/arass/go-fix-connector/fix"
 )
 
 func TestClassifyExecutionReport(t *testing.T) {

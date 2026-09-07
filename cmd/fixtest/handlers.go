@@ -11,7 +11,7 @@ package main
 import (
 	"log"
 
-	"github.com/arass/fix-protocol-go-example/fix"
+	"github.com/arass/go-fix-connector/fix"
 )
 
 // newCertificationHandlers returns every inbound handler needed by the

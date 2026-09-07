@@ -4,7 +4,7 @@ import (
 	"errors"
 	"testing"
 
-	internalfix "github.com/arass/fix-protocol-go-example/internal/fix"
+	internalfix "github.com/arass/go-fix-connector/internal/fix"
 )
 
 func TestSendOrderBeforeLogonFails(t *testing.T) {

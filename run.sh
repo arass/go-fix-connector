@@ -52,7 +52,7 @@ go mod tidy
 # Go can resolve the package from its module cache instead. That could run an
 # older downloaded implementation even though this script was started from a
 # newer checkout.
-expected_module="github.com/arass/fix-protocol-go-example"
+expected_module="github.com/arass/go-fix-connector"
 actual_module="$(go list -m -f '{{.Path}}')"
 
 if [ "$actual_module" != "$expected_module" ]; then

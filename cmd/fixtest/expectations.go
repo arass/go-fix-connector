@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/arass/fix-protocol-go-example/fix"
+	"github.com/arass/go-fix-connector/fix"
 )
 
 // certificationEventKind is a business-level interpretation of an inbound FIX

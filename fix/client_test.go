@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/arass/fix-protocol-go-example/fix"
+	"github.com/arass/go-fix-connector/fix"
 	"github.com/quickfixgo/quickfix"
 )
 
