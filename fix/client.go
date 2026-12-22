@@ -14,6 +14,8 @@ import (
 
 	internalfix "github.com/arass/go-fix-connector/internal/fix"
 	"github.com/quickfixgo/quickfix"
+	"github.com/quickfixgo/quickfix/config"
+	"github.com/quickfixgo/quickfix/store/file"
 )
 
 // ErrAlreadyStarted is returned when Start is called more than once for the
@@ -45,7 +47,7 @@ func WithHandlers(handlers Handlers) Option {
 }
 
 // WithMessageStoreFactory selects how quickfixgo persists sequence numbers and
-// messages. The default is an in-memory store, matching the original program.
+// messages. This overrides FileStorePath. Without either, history is in memory.
 func WithMessageStoreFactory(factory quickfix.MessageStoreFactory) Option {
 	return func(options *clientOptions) {
 		if factory != nil {
@@ -82,35 +84,39 @@ func NewClient(settings *quickfix.Settings, options ...Option) (*Client, error) 
 	if settings == nil {
 		return nil, errors.New("FIX settings are required")
 	}
-	if sessionCount := len(settings.SessionSettings()); sessionCount != 1 {
+	sessions := settings.SessionSettings()
+	if sessionCount := len(sessions); sessionCount != 1 {
 		return nil, fmt.Errorf("exactly one FIX session is supported; settings contain %d", sessionCount)
 	}
 
-	configuration := clientOptions{
-		storeFactory: quickfix.NewMemoryStoreFactory(),
-		logFactory:   quickfix.NewNullLogFactory(),
+	// SessionSettings returns a private copy with defaults applied.
+	var session *quickfix.SessionSettings
+	for _, effective := range sessions {
+		session = effective
 	}
+	configuration := clientOptions{logFactory: quickfix.NewNullLogFactory()}
 	for _, apply := range options {
 		if apply != nil {
 			apply(&configuration)
 		}
 	}
 
-	application := internalfix.NewApplication(configuration.handlers)
-	initiator, err := quickfix.NewInitiator(
-		application,
-		configuration.storeFactory,
-		settings,
-		configuration.logFactory,
-	)
-	if err != nil {
-		return nil, err
+	if configuration.storeFactory == nil {
+		configuration.storeFactory = quickfix.NewMemoryStoreFactory()
+		if session.HasSetting(config.FileStorePath) {
+			configuration.storeFactory = file.NewStoreFactory(settings)
+		}
 	}
 
-	return &Client{
-		application: application,
-		initiator:   initiator,
-	}, nil
+	application := internalfix.NewApplication(configuration.handlers)
+	client := &Client{application: application}
+	initiator, err := application.NewInitiator(session, configuration.storeFactory, configuration.logFactory, client.Stop)
+	if err != nil {
+		application.Close()
+		return nil, err
+	}
+	client.initiator = initiator
+	return client, nil
 }
 
 // Start starts the network initiator. A successful start only begins connection
@@ -167,7 +173,11 @@ func (c *Client) Stop() {
 	c.mu.Unlock()
 
 	if started {
+		c.application.CancelReconnect()
 		c.initiator.Stop()
+	} else {
+		// QuickFIX registers the session at construction, before Start.
+		c.application.Unregister()
 	}
 	c.application.Close()
 }

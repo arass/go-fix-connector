@@ -35,8 +35,12 @@ var interactiveMode bool
 func main() {
 	// 1. Define command line flags
 	cfgFileName := flag.String("cfg", "config.cfg", "Path to config file")
+	logonWait := flag.Duration("logon-wait", 2*time.Minute, "Total wait for initial FIX Logon, including reconnects")
 	flag.BoolVar(&interactiveMode, "interactive", false, "Wait for ENTER between each test case")
 	flag.Parse()
+	if *logonWait <= 0 {
+		log.Fatal("-logon-wait must be positive")
+	}
 
 	// 2. Open the configuration file
 	cfg, err := os.Open(*cfgFileName)
@@ -84,11 +88,13 @@ func main() {
 		collector: collector,
 	}
 
-	// 4. Wait for Logon before starting tests
+	// 4. Allow time for an ordinary retry (60s in the example) and a
+	// provisional reset. LogonTimeout applies to each individual connection.
 	log.Println("TestRunner: Waiting for FIX Logon...")
-	logonContext, cancelLogonWait := context.WithTimeout(context.Background(), 10*time.Second)
+	logonContext, cancelLogonWait := context.WithTimeout(context.Background(), *logonWait)
 	defer cancelLogonWait()
 	if err := client.WaitForLogon(logonContext); err != nil {
+		client.Stop()
 		log.Fatalf("TestRunner: Failed waiting for logon: %s", err)
 	}
 	log.Println("TestRunner: Logged on. Starting scenarios...")

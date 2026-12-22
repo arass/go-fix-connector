@@ -91,6 +91,51 @@ If you need to change the server details, edit `config.cfg`.
 *   **SenderCompID**: Your ID.
 *   **TargetCompID**: The server's ID.
 
+### Raptor sequence recovery
+
+Copy `config.cfg.example` to `config.cfg` and fill in the session details.
+Both commands and the Go client use the same Logon policy. Build with
+`go build ./...`. Run `go run ./cmd/thisgofix -cfg config.cfg` for a passive
+connection or `go run ./cmd/fixtest -cfg config.cfg` to submit certification
+orders. The runner allows two minutes for initial recovery. Use
+`-logon-wait 3m` for a longer window. Library callers choose their own
+`WaitForLogon` deadline.
+
+* `FileStorePath=store` now uses QuickFIX's file store for counters and
+  replay messages. Earlier versions ignored this setting. Check for existing
+  files for the session before upgrading. Without a path, the store is in
+  memory. A library-supplied `WithMessageStoreFactory` takes precedence.
+* `ResetOnLogon=auto` starts with the saved sequences. Ordinary retries use
+  `ReconnectInterval` (60 seconds in the example). QuickFIX handles gaps,
+  ResendRequest and SequenceReset (`35=4`). A fresh peer Logon at an unexpected
+  sequence 1 or with `34=1,141=Y` triggers a single reset reconnect after one
+  second. A normal Logon at the expected 1 needs no reset.
+* Other low Logons must occur on two consecutive attempts. For example, with
+  4176 expected, replies at 17 and 20 qualify if their SendingTimes increase.
+  Only one reply counts per connection. A disconnect after a qualifying reply
+  preserves it. A failed dial, timeout, Logout, authentication failure, invalid
+  reply, change in expected sequence or restart breaks the pair.
+* The reset Logon (`34=1,141=Y`) uses temporary memory. A fresh reply from
+  the configured peer must have `34=1` and either `141=Y` or no tag 141.
+  With 141 omitted, tag 789 must be absent or equal to 2. Explicit `141=N`
+  declines the reset. Recovery rejects replay indicators and timestamps
+  120 seconds or more from the local clock, or outside a stricter `MaxLatency`.
+* Only after QuickFIX accepts the reset does the client replace previous replay
+  history. Both directions continue at 2. Reconcile any missing executions
+  separately. A failed attempt keeps the original history and resumes ordinary
+  reconnects. Only a successful Logon or process restart rearms the attempt.
+  If a disk error interrupts a confirmed reset, check the store before restarting.
+
+Use `ResetOnLogon=N` to disable automatic recovery. `ResetOnLogon=Y` forces a
+reset **before every attempt**, even if it fails. Leave `ResetOnLogout=N`
+and `ResetOnDisconnect=N` at their defaults to preserve replay. Enabling
+either disables the automatic default and conflicts with explicit `auto`.
+The client declines unsolicited live reset Logons. Leave QuickFIX's separate
+`ResetSeqTime` unset. Normal session schedule boundaries still apply.
+
+The omitted-141 reply was observed in Raptor logs. The recovery exchange
+has been tested with a simulated counterparty. Lee's next Raptor run should
+confirm acceptance and traffic in both directions starting at 2.
 
 ## Use the API from Another Go Project
 
@@ -131,7 +176,7 @@ if err := client.Start(); err != nil {
 }
 defer client.Stop()
 
-ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 defer cancel()
 if err := client.WaitForLogon(ctx); err != nil {
 	log.Fatal(err)
@@ -283,7 +328,7 @@ Press **Ctrl+C** in your terminal to stop the application gracefully.
 
 ## How to Run Tests
 
-To run the unit tests we added:
+Run the unit and loopback tests without connecting to Raptor:
 
 ```bash
 go test ./...
@@ -301,8 +346,10 @@ go test ./...
 **Fix**: Check if the Host and Port in `config.cfg` are correct.
 
 ### Error: `MsgSeqNum too low`
-**Reason**: This means your `store/` folder is out of sync with the server (e.g., the server was reset but your local files weren't).
-**Fix**: Delete the `store/` folder and try again. This resets your sequence numbers.
+Compare the expected and received sequence numbers in the Logon logs.
+Keep the replay files. If [automatic recovery](#raptor-sequence-recovery)
+does not complete, coordinate the next sender and target numbers with the
+counterparty before resetting either side.
 
 ### Tip: Understanding Order Status
 **Always look at the ExecutionReport.**

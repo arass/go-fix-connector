@@ -1,3 +1,5 @@
+// This file connects QuickFIX callbacks to client readiness, inbound events
+// and the order builders used by both commands.
 package fix
 
 import (
@@ -26,6 +28,9 @@ type Application struct {
 	stateChange chan struct{}
 	handlers    Handlers
 	dispatcher  *eventDispatcher
+	recovery    *logonRecovery
+	startupErr  error
+	stopRetry   chan struct{}
 }
 
 // NewApplication creates a new instance of our FIX application logic.
@@ -51,6 +56,22 @@ func (a *Application) OnCreate(sessionID quickfix.SessionID) {
 
 // OnLogon is called when we successfully connect and authenticate with the server.
 func (a *Application) OnLogon(sessionID quickfix.SessionID) {
+	// QuickFIX has accepted the reply. Finish any provisional reset before
+	// waking a caller that might immediately submit its first order.
+	if a.recovery != nil {
+		if err := a.recovery.loggedOn(); err != nil {
+			err = fmt.Errorf("confirmed FIX reset could not be saved, check the store before restarting: %w", err)
+			a.mu.Lock()
+			a.startupErr = err
+			a.mu.Unlock()
+			a.setConnectionState(sessionID, false)
+			log.Print(err)
+			a.dispatcher.reportError(err)
+			// Stop waits for this engine callback to return.
+			go a.recovery.stopClient()
+			return
+		}
+	}
 	log.Printf("Connection: Logged On to %s", sessionID)
 	a.setConnectionState(sessionID, true)
 	if a.handlers.OnLogon != nil {
@@ -61,6 +82,9 @@ func (a *Application) OnLogon(sessionID quickfix.SessionID) {
 
 // OnLogout is called when we disconnect from the server.
 func (a *Application) OnLogout(sessionID quickfix.SessionID) {
+	if a.recovery != nil {
+		a.recovery.disconnected()
+	}
 	a.setConnectionState(sessionID, false)
 	log.Printf("Connection: Logged Out from %s", sessionID)
 	if a.handlers.OnLogout != nil {
@@ -69,9 +93,19 @@ func (a *Application) OnLogout(sessionID quickfix.SessionID) {
 	}
 }
 
-// Close drains and stops the event dispatcher. The public Client calls this
+// Unregister releases a constructed session if the initiator never ran.
+func (a *Application) Unregister() {
+	_ = quickfix.UnregisterSession(a.sessionID)
+}
+
+// Close releases the store and stops the event dispatcher. The public Client calls this
 // during shutdown after quickfixgo has stopped producing callbacks.
 func (a *Application) Close() {
+	if a.recovery != nil && a.recovery.store != nil {
+		if err := a.recovery.store.original.Close(); err != nil {
+			log.Printf("FIX store close failed: %v", err)
+		}
+	}
 	a.dispatcher.close()
 }
 
@@ -86,6 +120,11 @@ func (a *Application) DrainEvents(ctx context.Context) error {
 func (a *Application) WaitForLogon(ctx context.Context) error {
 	for {
 		a.mu.RLock()
+		if a.startupErr != nil {
+			err := a.startupErr
+			a.mu.RUnlock()
+			return err
+		}
 		if a.loggedOn {
 			a.mu.RUnlock()
 			return nil
@@ -113,10 +152,16 @@ func (a *Application) setConnectionState(sessionID quickfix.SessionID, loggedOn 
 	close(previous)
 }
 
-func (a *Application) currentSessionID() quickfix.SessionID {
+// A caller can finish building an order just as the session disconnects.
+// Keep the readiness check and enqueue together so a late order cannot
+// be persisted into the temporary store on the next connection.
+func (a *Application) send(msg *quickfix.Message) error {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	return a.sessionID
+	if !a.loggedOn {
+		return fmt.Errorf("FIX session disconnected before send")
+	}
+	return quickfix.SendToTarget(msg, a.sessionID)
 }
 
 // IsLoggedOn reports whether the configured FIX session is currently ready for
@@ -134,6 +179,9 @@ func (a *Application) ToAdmin(msg *quickfix.Message, sessionID quickfix.SessionI
 
 	// If it's a Logon message (MsgType="A"), we log it.
 	if err == nil && msgType == MsgTypeLogon {
+		if a.recovery != nil && !a.IsLoggedOn() {
+			a.recovery.outgoing(msg, sessionID)
+		}
 		log.Printf("Admin: Sending Logon message...")
 	}
 }
@@ -156,6 +204,10 @@ func (a *Application) FromAdmin(msg *quickfix.Message, sessionID quickfix.Sessio
 
 	// 2. Switch based on the message type
 	switch msgType {
+	case MsgTypeLogon:
+		if a.recovery != nil {
+			return a.recovery.incoming(msg, sessionID, time.Now())
+		}
 	case MsgTypeReject:
 		// Tag 35 = 3: The server is rejecting a session-level message (like an unauthorized order)
 		reject, parseErr := parseSessionReject(msg, sessionID, time.Now().UTC())
@@ -438,7 +490,7 @@ func (a *Application) SendOrder(p OrderParams) (OrderRef, error) {
 
 	// 4. Send the message to the session
 	log.Printf("Action: Sending New Order Single (ID: %s, Symbol: %s, Side: %s, Type: %s)...", p.ClOrdID, p.Symbol, p.Side, p.OrdType)
-	err := quickfix.SendToTarget(msg, a.currentSessionID())
+	err := a.send(msg)
 	if err != nil {
 		log.Printf("Error: Failed to send order: %s", err)
 		return OrderRef{}, err
@@ -558,7 +610,7 @@ func (a *Application) SendMultilegOrder(p MultilegOrderParams) (string, error) {
 	msg.Body.SetGroup(legs)
 
 	log.Printf("Action: Sending New Order Multileg (ID: %s, Symbol: %s, Legs: %d, Type: %s)...", p.ClOrdID, p.Symbol, len(p.Legs), p.OrdType)
-	err := quickfix.SendToTarget(msg, a.currentSessionID())
+	err := a.send(msg)
 	if err != nil {
 		log.Printf("Error: Failed to send multi-leg order: %s", err)
 		return "", err
@@ -581,7 +633,7 @@ func (a *Application) SendOrderStatusRequest(p OrderStatusRequestParams) error {
 	msg.Body.SetField(TagSide, quickfix.FIXString(p.Order.Order.Side))
 
 	log.Printf("Action: Sending Order Status Request (ID: %s)...", p.Order.ClOrdID)
-	if err := quickfix.SendToTarget(msg, a.currentSessionID()); err != nil {
+	if err := a.send(msg); err != nil {
 		return fmt.Errorf("send order status request: %w", err)
 	}
 	return nil
@@ -658,7 +710,7 @@ func (a *Application) SendReplaceOrder(p ReplaceOrderParams) (string, error) {
 	}
 
 	log.Printf("Action: Sending Order Replace Request (Target ID: %s, New ID: %s)...", p.Order.ClOrdID, p.ClOrdID)
-	if err := quickfix.SendToTarget(msg, a.currentSessionID()); err != nil {
+	if err := a.send(msg); err != nil {
 		return "", fmt.Errorf("send replace order: %w", err)
 	}
 	return p.ClOrdID, nil
@@ -684,7 +736,7 @@ func (a *Application) SendCancelOrder(p CancelOrderParams) (string, error) {
 	msg.Body.SetField(TagTransactTime, quickfix.FIXString(fixTimestamp(time.Now())))
 
 	log.Printf("Action: Sending Order Cancel Request (Target ID: %s, Cancel ID: %s)...", p.Order.ClOrdID, p.ClOrdID)
-	if err := quickfix.SendToTarget(msg, a.currentSessionID()); err != nil {
+	if err := a.send(msg); err != nil {
 		return "", fmt.Errorf("send cancel order: %w", err)
 	}
 	return p.ClOrdID, nil

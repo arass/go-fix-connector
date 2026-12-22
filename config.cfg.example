@@ -1,7 +1,13 @@
 [DEFAULT]
 ConnectionType=initiator
 ReconnectInterval=60
+# First try normal replay. A qualifying Logon can trigger one reset after 1s.
+# Use N for ordinary replay only. Y clears history before every Logon.
+ResetOnLogon=auto
+ResetOnLogout=N
+ResetOnDisconnect=N
 HeartBtInt=30
+# Keep session counters and replay messages across process restarts.
 FileStorePath=store
 FileLogPath=log
 StartTime=00:00:00
